@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rollout-diff"
+version = "0.1.0"
+description = "Compare two videos of the same robot job and say what changed: slower, extra, skipped, ends early."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy", "opencv-python", "torch", "pandas", "pyarrow"]
+
+[project.scripts]
+rollout-diff = "rollout_diff.cli:main"
+
+[tool.setuptools]
+packages = ["rollout_diff"]
