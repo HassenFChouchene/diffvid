@@ -71,6 +71,16 @@ A person's timing varies by about ±0.15 s per second of task, and some good run
 
 **3. End-state check (experimental, `--end-check`)** — compares B's final view with A's on the patches where A's task changed the scene (first vs last frame). On the lego runs: all 10 unseen real ends pass, but only 5 of 10 synthetic "brick never moved" ends are caught. On the busybox runs it cannot work: the gripper still covers the switch when recording stops. A dependable success check needs object-level detection.
 
+**4. A third setup: harder** — `anuma/so101_tray_red`, 50 human runs of "pick up the red cube and place it in the tray", fixed overhead camera (`experiments/tray_eval.py`). Calibrated on the 25 even-numbered runs only, tested on the 25 odd-numbered ones.
+
+| Test (global fingerprint) | Result |
+| :--- | :--- |
+| Unseen good runs flagged | 5 of 25 |
+| Planted +1 / +2 / +3 s slowdown caught | 8 / 13 / 17 of 25 (at the right place: 2 / 6 / 8) |
+| Runs in a changed scene (blue distractor cube, tray moved) flagged | 31 of 50 and 9 of 20 |
+
+Clearly weaker than on the first two datasets: many catches are not at the planted slowdown, so they come from the runs' own deviations. This setup is still being analysed (residual fingerprint, causes of the false alarms); see `docs/PLAN.md`.
+
 ## Limits
 
 * No success labels in the public data: short runs were *assumed* to be good, and the end-state check is weak.

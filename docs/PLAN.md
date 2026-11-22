@@ -439,3 +439,20 @@ Options: `--cam`, `--fp global|residual`, `--fps`, `--alike`, `--idle`, `--min` 
 2. `rollout-diff calibrate good_runs...` → measured "alike" level and per-step timing band, saved to a file and used by the diff.
 3. Success from video (object facts, v3), e.g. "is the switch up at the end?".
 4. Licence file (MIT planned) and first git commit, when the user decides.
+
+### Update: third dataset (SO-101 tray, overhead camera)
+
+**Data:** `anuma/so101_tray_red` (Apache-2.0): 50 human-teleoperated runs of "pick up the red cube and place it in the tray", fixed overhead camera, 30 fps. `anuma/fail2_so101_tray_red` / `fail3_so101_tray_red` sound like failures but are not: the red cube still ends in the tray; the scene differs (blue distractor cube, tray moved). Only 20 of fail3's 50 runs were read (its episode list is split over two files: the known reader limit). Script: `experiments/tray_eval.py`.
+
+**Protocol:** calibrate on the even-numbered runs only (reference = median length, run 22); test on the 25 odd-numbered runs, then on the same runs with a smooth slowdown planted in the middle; then the changed-scene runs.
+
+**Results, global fingerprint:**
+
+| Test | Result |
+| :--- | :--- |
+| Unseen good runs flagged | 5 of 25 |
+| Planted +1 / +2 / +3 s slowdown caught | 8 / 13 / 17 of 25 |
+| … at the right place | 2 / 6 / 8 of 25 |
+| Changed scenes flagged | 31 of 50 (fail2), 9 of 20 (fail3) |
+
+Clearly weaker than on the first two datasets: many catches are not at the planted slowdown, so they come from the runs' own deviations.
