@@ -3,6 +3,7 @@
     python examples/make_demo_gif.py "data/bb/b1#7" "data/bb/b2#5" --cam top --fp residual --out docs/demo.gif
 """
 import argparse
+import re
 
 import cv2
 import numpy as np
@@ -18,14 +19,17 @@ ap.add_argument("--cam", default="side")
 ap.add_argument("--fp", default="global")
 ap.add_argument("--fps", type=int, default=10)
 ap.add_argument("--frames", type=int, default=70, help="frames in the GIF")
+ap.add_argument("--width", type=int, default=320, help="width of each run's picture")
+ap.add_argument("--alike", type=float, help="'looks alike' level (default per --fp)")
+ap.add_argument("--min", type=float, default=1.0, help="hide items shorter than this many seconds")
 ap.add_argument("--out", default="docs/demo.gif")
 args = ap.parse_args()
 
 fa, fb = load_run(args.a, args.fps, args.cam), load_run(args.b, args.fps, args.cam)
-res = compare(fa, fb, fps=args.fps, fp=args.fp)
-shown, verdict = summary(res)
+res = compare(fa, fb, fps=args.fps, fp=args.fp, alike=args.alike)
+shown, verdict = summary(res, args.min)
 (sa, _), (sb, _) = res["trim_a"], res["trim_b"]
-path, W = res["path"], 320
+path, W = res["path"], args.width
 bars = [(_steps(it, path, sa), COLORS[it["kind"]]) for it in shown]
 hexbgr = lambda h: tuple(int(h[k:k + 2], 16) for k in (5, 3, 1))
 
@@ -45,8 +49,9 @@ for s in np.linspace(0, len(path) - 1, args.frames).astype(int):
         cv2.rectangle(bar, (x0, 6), (max(x1, x0 + 3), 18), hexbgr(color), -1)
     x = int(top.shape[1] * s / (len(path) - 1))
     cv2.line(bar, (x, 2), (x, 22), (0, 0, 0), 2)
-    text = f"{verdict}: {shown[0]['kind']} {shown[0]['text']}" if shown else verdict
-    cv2.putText(bar, text[:78], (6, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (30, 30, 30), 1)
+    short = re.split(r" \(|, ", shown[0]["text"])[0] if shown else ""    # "+3.0 s at A 1.7-2.2 s"
+    text = f"{verdict}: {shown[0]['kind']} {short}" if shown else f"{verdict}: no differences"
+    cv2.putText(bar, text, (6, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (30, 30, 30), 1)
     images.append(Image.fromarray(cv2.cvtColor(np.vstack([top, bar]), cv2.COLOR_BGR2RGB)))
 images[0].save(args.out, save_all=True, append_images=images[1:], duration=120, loop=0, optimize=True)
 print(f"wrote {args.out} ({len(images)} frames)")

@@ -469,3 +469,21 @@ Clearly weaker than on the first two datasets: many catches are not at the plant
 * The residual fingerprint is right for this overhead view: catches are almost always at the planted slowdown.
 * The 4 flagged good runs (1, 11, 27, 29; 15.4–18.4 s vs median 14.4 s) are real local slowdowns of 1.2–3.4 s. Run 11 checked on the frames (`out/so101_tray_red_ep22_vs_so101_tray_red_ep11_hunks.png`): 2.4 s longer in the first reach, cube at another start position.
 * Weaker than on the first dataset because the cube start position varies a lot between runs, so good runs move differently. Lesson: fits best when runs start from the same layout (a production cell); otherwise use more calibration runs or one reference per layout.
+
+### Update: real failures on plain mp4 files (spinning table)
+
+**Data:** `ewinchell07/so101-spinning-table-success-head-wrist` (25 successes) and `ewinchell07/so101-spinning-table-failures` (3 real failures), Apache-2.0, head camera, same setup. The larger `-success-head` set (63 runs) was filmed in a different setup (other camera pose and table), so it cannot be compared with the failures.
+
+**How:** runs exported as plain mp4 (`experiments/export_mp4.py`), then only the `rollout-diff` command (`experiments/spin_eval.sh`): calibrate on the 13 even-numbered successes (reference ok_20, median length), diff the 12 odd-numbered successes and the 3 failures.
+
+| Test | Global | Residual |
+| :--- | :---: | :---: |
+| Unseen successes flagged | 3 of 12 | 4 of 12 |
+| Real failures caught | 2 of 3 | 0 of 3 |
+
+* Caught: fail_01 "SKIPPED: B skips A 6.1–7.9 s" (never carries the block to the basket, checked on the GIF frame), fail_02 slow step at the grasp.
+* Missed: fail_00 (block knocked off the table): normal-looking motion, wrong outcome. `--end-check` did not catch it either (it only flagged ok_15 again).
+* Flagged successes: ok_03 and ok_19 slow steps, ok_15 ends 3.3 s earlier than the reference.
+* Only 3 public labelled failures: indicative, not proof.
+
+**Gallery:** `docs/spin_fail01.gif` (real failure), `docs/tray_run11.gif` (tray, +3 s reach), `docs/lego_ep22.gif` (hover, `--min 0.5`). `examples/make_demo_gif.py` gained `--width`, `--alike`, `--min` and a short caption.

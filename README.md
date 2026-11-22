@@ -84,6 +84,26 @@ A person's timing varies by about ±0.15 s per second of task, and some good run
 * The 4 flagged good runs are real deviations, not tool errors: e.g. run 11 spends 2.4 s longer in the first reach (checked on the frames).
 * Weaker than on the first dataset (+2 s: 10 of 25 vs 10 of 10), because here the cube starts at a different place in every run, so the motion itself differs between good runs. The tool fits best when runs start from the same layout, as in a production cell; with varied layouts it needs more calibration runs or one reference per layout.
 
+**5. Real failures, on plain mp4 files** — `ewinchell07/so101-spinning-table-success-head-wrist` (25 successes) and `-failures` (3 real failures), "pick the block off the spinning table and put it in the basket", head camera. The runs were exported as ordinary `.mp4` files (`experiments/export_mp4.py`) and checked with the `rollout-diff` command only (`experiments/spin_eval.sh`): calibrated on the 13 even-numbered successes, tested on the other 12 successes and the 3 failures.
+
+| Test | Global fingerprint | Residual fingerprint |
+| :--- | :---: | :---: |
+| Unseen successes flagged | 3 of 12 | 4 of 12 |
+| **Real failures caught** | **2 of 3** | 0 of 3 |
+
+* Caught: one failure skips the carry-to-basket part ("SKIPPED: B skips A 6.1–7.9 s", animation below); another is slow at the grasp.
+* Missed: the run that knocks the block off the table. The arm's motion looked normal; only the outcome was wrong, and the experimental end-state check did not catch it either.
+* The 3 flagged successes are real deviations (a slow grasp, a run recorded 3.3 s shorter), but they show the price: on this small set, catching failures by motion alone costs false alarms. Only 3 labelled failures exist in public data for this setup, so these numbers are indicative, not proof.
+
+## Gallery
+
+| | |
+| :---: | :---: |
+| ![real failure: the block is never carried to the basket](docs/spin_fail01.gif) | ![tray: the reach takes 3 s longer](docs/tray_run11.gif) |
+| **Real failure** (spinning table): B never carries the block to the basket → SKIPPED | **Tray**: B spends 3 s longer on the first reach → MORE TIME |
+| ![lego: the gripper hovers before grasping](docs/lego_ep22.gif) | |
+| **Lego** (`--min 0.5`): the gripper hovers about 0.8 s longer before grasping | |
+
 ## Limits
 
 * No success labels in the public data: short runs were *assumed* to be good, and the end-state check is weak.
