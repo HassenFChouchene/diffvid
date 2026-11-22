@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["numpy", "opencv-python", "torch", "pandas", "pyarrow"]
 
+[project.optional-dependencies]
+objects = ["transformers>=4.40"]      # --object: Grounding DINO tiny (Apache-2.0)
+
 [project.scripts]
 rollout-diff = "rollout_diff.cli:main"
 

@@ -6,16 +6,17 @@ import json
 import cv2
 
 COLORS = {"MORE TIME": "#d97706", "ENDS EARLY": "#dc2626", "SKIPPED": "#7c3aed", "LESS TIME": "#2563eb",
-          "SLOW STEP": "#b91c1c", "END DIFFERS": "#be185d"}
+          "SLOW STEP": "#b91c1c", "END DIFFERS": "#be185d", "OBJECT": "#0f766e"}
 FAILS = {"MORE TIME", "ENDS EARLY", "SKIPPED"}
 
 
-def summary(res, min_s=1.0, floor_items=None):
+def summary(res, min_s=1.0, floor_items=None, obj_items=None):
     """One line per item that matters (>= min_s seconds), the verdict, and the items with their texts.
 
     Without a calibration, any MORE TIME / SKIPPED / ENDS EARLY item >= min_s fails the run.
     With a calibration (floor_items given), timing is judged by the learned normal band instead:
-    SLOW STEP and END DIFFERS fail, MORE TIME fails only for its 'extra' part (doing something new)."""
+    SLOW STEP and END DIFFERS fail, MORE TIME fails only for its 'extra' part (doing something new).
+    Object items (objects.object_items: the object ends elsewhere or is gone) always fail."""
     fps, sa, sb = res["fps"], res["trim_a"][0], res["trim_b"][0]
     ta = lambda k: f"{(k + sa) / fps:.1f}"
     tb = lambda k: f"{(k + sb) / fps:.1f}"
@@ -43,16 +44,20 @@ def summary(res, min_s=1.0, floor_items=None):
         else:
             text = f"-{sec:.1f} s at A {ta(a0)}-{ta(a1)} s (B faster)"
         shown.append(dict(it, text=text, seconds=sec))
+    shown += [dict(it, seconds=0.0) for it in obj_items or []]
     if floor_items is None:
-        fail = any(it["kind"] in FAILS for it in shown)
+        fail = any(it["kind"] in FAILS | {"OBJECT"} for it in shown)
     else:
-        fail = any(it["kind"] in ("SLOW STEP", "END DIFFERS", "ENDS EARLY", "SKIPPED") for it in shown) or \
+        fail = any(it["kind"] in ("SLOW STEP", "END DIFFERS", "ENDS EARLY", "SKIPPED", "OBJECT") for it in shown) or \
             any(it["kind"] == "MORE TIME" and it["extra"] / fps >= min_s for it in shown)
     return shown, "FAIL" if fail else "PASS"
 
 
-def _steps(it, path, sa=0):
+def _steps(it, path, sa=0, sb=0):
     """First and last path step of an item (for the timeline)."""
+    if it["kind"] == "OBJECT":                         # untrimmed B frame
+        s = [n for n, p in enumerate(path) if p[1] >= it["b_frame"] - sb] or [len(path) - 1]
+        return [s[0], s[0]]
     if it["kind"] in ("ENDS EARLY", "END DIFFERS"):
         return [len(path) - 1, len(path) - 1]
     if it["kind"] == "SLOW STEP":                      # untrimmed A frames
@@ -73,11 +78,12 @@ def _jpegs(frames, width=320):
     return out
 
 
-def write_html(res, fa, fb, out, name_a, name_b, min_s=1.0, floor_items=None, floor_note=""):
-    shown, verdict = summary(res, min_s, floor_items)
+def write_html(res, fa, fb, out, name_a, name_b, min_s=1.0, floor_items=None, floor_note="",
+               obj_items=None):
+    shown, verdict = summary(res, min_s, floor_items, obj_items)
     (sa, ea), (sb, eb) = res["trim_a"], res["trim_b"]
     data = dict(A=_jpegs(fa[sa:ea]), B=_jpegs(fb[sb:eb]), path=res["path"], fps=res["fps"], sa=sa, sb=sb,
-                items=[dict(kind=it["kind"], text=it["text"], steps=_steps(it, res["path"], sa),
+                items=[dict(kind=it["kind"], text=it["text"], steps=_steps(it, res["path"], sa, sb),
                             color=COLORS[it["kind"]]) for it in shown])
     page = TEMPLATE.replace("__DATA__", json.dumps(data)).replace("__TITLE__", "rollout-diff report") \
         .replace("__A__", html.escape(str(name_a))).replace("__B__", html.escape(str(name_b))) \

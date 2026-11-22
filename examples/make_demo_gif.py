@@ -22,15 +22,23 @@ ap.add_argument("--frames", type=int, default=70, help="frames in the GIF")
 ap.add_argument("--width", type=int, default=320, help="width of each run's picture")
 ap.add_argument("--alike", type=float, help="'looks alike' level (default per --fp)")
 ap.add_argument("--min", type=float, default=1.0, help="hide items shorter than this many seconds")
+ap.add_argument("--object", help="also run the object check for this object and draw its box")
+ap.add_argument("--target", help="where the object should end (see rollout-diff --target)")
 ap.add_argument("--out", default="docs/demo.gif")
 args = ap.parse_args()
 
 fa, fb = load_run(args.a, args.fps, args.cam), load_run(args.b, args.fps, args.cam)
 res = compare(fa, fb, fps=args.fps, fp=args.fp, alike=args.alike)
-shown, verdict = summary(res, args.min)
+obj_items = None
+if args.object:
+    from rollout_diff.objects import draw, object_items
+    obj_items, ta, tb, _ = object_items(fa, fb, args.object, fps=args.fps, target=args.target)
+    fa, fb = draw(fa, ta), draw(fb, tb)
+shown, verdict = summary(res, args.min, None, obj_items)
+shown = sorted(shown, key=lambda it: it["kind"] != "OBJECT")         # the object item first, if any
 (sa, _), (sb, _) = res["trim_a"], res["trim_b"]
 path, W = res["path"], args.width
-bars = [(_steps(it, path, sa), COLORS[it["kind"]]) for it in shown]
+bars = [(_steps(it, path, sa, sb), COLORS[it["kind"]]) for it in shown]
 hexbgr = lambda h: tuple(int(h[k:k + 2], 16) for k in (5, 3, 1))
 
 images = []
@@ -49,7 +57,8 @@ for s in np.linspace(0, len(path) - 1, args.frames).astype(int):
         cv2.rectangle(bar, (x0, 6), (max(x1, x0 + 3), 18), hexbgr(color), -1)
     x = int(top.shape[1] * s / (len(path) - 1))
     cv2.line(bar, (x, 2), (x, 22), (0, 0, 0), 2)
-    short = re.split(r" \(|, ", shown[0]["text"])[0] if shown else ""    # "+3.0 s at A 1.7-2.2 s"
+    text = shown[0]["text"].replace(" object sizes away from where it ends in A", " sizes from A's end")         .replace(" (in A it ends inside)", "") if shown else ""
+    short = re.split(r" \(|, ", text)[0]                     # "+3.0 s at A 1.7-2.2 s"
     text = f"{verdict}: {shown[0]['kind']} {short}" if shown else f"{verdict}: no differences"
     cv2.putText(bar, text, (6, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (30, 30, 30), 1)
     images.append(Image.fromarray(cv2.cvtColor(np.vstack([top, bar]), cv2.COLOR_BGR2RGB)))

@@ -65,6 +65,12 @@ def main(argv=None):
                          "only meaningful when the robot returns to its start pose)")
     ap.add_argument("--alike", type=float, help="cost below which matched frames look alike (default per --fp)")
     ap.add_argument("--idle", type=float, help="still-frame threshold (default per --fp)")
+    ap.add_argument("--object", help="also check where this object ends, e.g. 'cube' (name it simply; "
+                                     "leave out the colour if it varies between runs)")
+    ap.add_argument("--target", help="where the object should end, e.g. 'basket': then B passes when the object ends "
+                                     "inside it, like in A, even if the target stands elsewhere in the picture")
+    ap.add_argument("--object-tol", type=float, default=3.0,
+                    help="the object may end this many object sizes away from where it ends in A (default 3)")
     ap.add_argument("--min", type=float, default=1.0, help="hide items shorter than this many seconds")
     ap.add_argument("--out", help="write an HTML report here")
     ap.add_argument("--json", help="write the items as JSON here")
@@ -82,7 +88,13 @@ def main(argv=None):
     fb = load_run(args.b, args.fps, args.cam)
     res = compare(fa, fb, fps=args.fps, fp=args.fp, alike=args.alike, idle=args.idle)
     floor_items = check_floor(res, floor, args.end_check) if floor else None
-    shown, verdict = summary(res, args.min, floor_items)
+    obj_items = None
+    if args.object:
+        from .objects import draw, object_items
+        print(f"looking for '{args.object}' in both runs (about 0.5 s per checked frame on a laptop GPU) ...")
+        obj_items, ta, tb, _ = object_items(fa, fb, args.object, fps=args.fps, tol=args.object_tol, target=args.target)
+        fa, fb = draw(fa, ta), draw(fb, tb)              # boxes in the report
+    shown, verdict = summary(res, args.min, floor_items, obj_items)
 
     print(f"rollout-diff  A {args.a} ({len(fa) / args.fps:.1f} s)  B {args.b} ({len(fb) / args.fps:.1f} s)")
     for it in shown:
@@ -92,7 +104,7 @@ def main(argv=None):
     print(f"Result: {verdict}")
     note = f"calibrated on {floor['runs']} good runs" if floor else ""
     if args.out:
-        write_html(res, fa, fb, args.out, args.a, args.b, args.min, floor_items, note)
+        write_html(res, fa, fb, args.out, args.a, args.b, args.min, floor_items, note, obj_items)
         print(f"wrote {args.out}")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:

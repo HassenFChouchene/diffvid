@@ -242,10 +242,16 @@ def durations(t, w):
     return t[w:] - t[:-w]
 
 
+def _fp(run):
+    """Frames -> (global, patch) fingerprints; an already fingerprinted run (a tuple) is passed through."""
+    return run if isinstance(run, tuple) else fingerprints(run)
+
+
 def compare(fa, fb, fps=10, fp="global", alike=None, idle=None):
-    """Line up run B against run A. Returns a dict with the path, labels, grouped items and trims."""
-    ga, pa = fingerprints(fa)
-    gb, pb = fingerprints(fb)
+    """Line up run B against run A (frames, or fingerprints from `fingerprints` to skip the model).
+    Returns a dict with the path, labels, grouped items and trims."""
+    ga, pa = _fp(fa)
+    gb, pb = _fp(fb)
     ends = dict(first_a=pa[0], last_a=pa[-1], last_b=pb[-1])      # patch tokens for the end-state check
     if fp == "residual":
         ga, gb = residual_fp(pa, pb)
@@ -297,12 +303,13 @@ def calibrate(ref_frames, good, fps=10, fp="global", log=print):
     if len(good) < 3:
         raise ValueError("calibrate needs at least 3 good runs besides the reference")
     costs, T, lasts = [], [], []
+    ref = _fp(ref_frames)
     for n, fb in enumerate(good):
-        res = compare(ref_frames, fb, fps=fps, fp=fp)
+        res = compare(ref, fb, fps=fps, fp=fp)
         costs += res["cost"]
         T.append(timing(res))
         lasts.append(res["last_b"])
-        log(f"  good run {n + 1}/{len(good)}: {len(fb) / fps:.1f} s, path cost median {np.median(res['cost']):.3f}")
+        log(f"  good run {n + 1}/{len(good)}: {res['len_b'] / fps:.1f} s, path cost median {np.median(res['cost']):.3f}")
     task = task_patches(res["first_a"], res["last_a"])
     ends = [end_distance(res["last_a"], last, task) for last in lasts]
     timing_floor = []
@@ -312,7 +319,7 @@ def calibrate(ref_frames, good, fps=10, fp="global", log=print):
         loo = [_worst(D[k], *_band(D[:k] + D[k + 1:], fps))[0] for k in range(len(D))]
         med, spread = _band(D, fps)
         timing_floor.append(dict(seconds=s, w=w, thr=1.1 * max(loo), med=med.tolist(), spread=spread.tolist()))
-    return dict(fps=fps, fp=fp, alike=float(np.percentile(costs, 99)), runs=len(good), len_ref=len(ref_frames),
+    return dict(fps=fps, fp=fp, alike=float(np.percentile(costs, 99)), runs=len(good), len_ref=len(ref[0]),
                 timing=timing_floor, end=dict(task=task.tolist(), thr=1.1 * max(ends), good=ends))
 
 

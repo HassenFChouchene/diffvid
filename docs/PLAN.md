@@ -487,3 +487,30 @@ Clearly weaker than on the first two datasets: many catches are not at the plant
 * Only 3 public labelled failures: indicative, not proof.
 
 **Gallery:** `docs/spin_fail01.gif` (real failure), `docs/tray_run11.gif` (tray, +3 s reach), `docs/lego_ep22.gif` (hover, `--min 0.5`). `examples/make_demo_gif.py` gained `--width`, `--alike`, `--min` and a short caption.
+
+### Update: object check (`--object`, `--target`), the start of v3
+
+**Why:** fail_00 (cube knocked off the turntable) passed, and the only hint came late: "B faster at A 8.9–12.3 s" = B 6.6 s, when the arm goes home without the carry. The cube falls at 4.7 s. The global fingerprint does not see the small cube (path cost flat at about 0.15 while it falls).
+
+**Tried first, rejected (spinning table, global):**
+* A huge speed-up means skipped: good runs show the same up to 41× (they skip the reference's pauses).
+* A step much faster than in any good run (calibrated like SLOW STEP): fail_00 z 6.0 below the alarm level 8.8, and ok_23 flagged.
+* B's final view patch by patch against all good runs' final views: points at the right cell (cube on the floor, 11× normal), but good runs reach 6.7× with only 13 to learn from.
+
+**Object check** (`rollout_diff/objects.py`): Grounding DINO tiny (Apache-2.0, `transformers`) finds the object by name every 5th frame plus the last 5, at 480 px; the time is then pinned down frame by frame.
+* About 0.6 s per frame on the laptop GPU (power-capped at 40 W, shared with another app); batches of 8 at 800 px overflowed 8 GB and crawled. The image preparation is only 26 ms.
+* For "cube", the basket is often the best box (score 0.4–0.56 against 0.27–0.39 for the cube inside it), and a flat strip of red tape scores 0.21–0.33. So all boxes are kept, the object's size and shape (area, width/height) are learned from A's first second (the cube alone on the turntable), and only boxes within 4× area and 1.6× shape count, with score ≥ 0.25.
+* Ends: good runs end at most 0.15 picture widths apart (about 2 cube sizes); fail_00 ends 0.29 from the nearest good end. Without a target: B fails when its end is more than 3 object sizes from A's. With `--target basket`: B fails when the object ends outside the best "basket" box of its last frame, if it ends inside in A ("basket" scores only 0.21–0.27, but it is always the best box).
+* When: the first frame at its final place (within 1 object size) after the last frame elsewhere; or, when it is gone, the last frame it is seen.
+
+| Runs (reference = one good run) | Good runs flagged | Failures flagged |
+| :--- | :---: | :---: |
+| Spinning table, `cube`, `--target basket` (ref ok_20) | 0 of 24 | 3 of 3 |
+| Spinning table, `cube`, no target | 0 of 24 | 3 of 3 |
+| Tray, `red cube`, `--target tray` (ref 22): odd runs 1–19, fail2 runs 0–9 (tray moved, blue distractor) | 0 of 10, 0 of 10 | – |
+| Tray, no target | 0 of 10, 10 of 10 (the tray stands elsewhere) | – |
+| Lego, `lego brick` (ref 0, runs 1–10) | skipped: not visible at the end (inside the box) | – |
+
+* fail_00: "cube ends outside the basket (in A it ends inside); it arrives there at B 4.9 s" (it falls at 4.7 s). fail_01: "last seen at B 4.1 s" (picked up at 4.2 s, never placed). fail_02: "last seen at B 9.5 s". All checked on the frames.
+* The picking rules were set while looking at the spinning-table runs, so those numbers are not an unseen test; the tray numbers are, apart from the target rule.
+* `tests/test_objects.py`: the logic on made-up boxes (good, knocked off, gone, moved basket). `experiments/object_eval.py` caches the detector boxes in `data/cache/objects/`.
