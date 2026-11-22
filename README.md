@@ -73,13 +73,16 @@ A person's timing varies by about ±0.15 s per second of task, and some good run
 
 **4. A third setup: harder** — `anuma/so101_tray_red`, 50 human runs of "pick up the red cube and place it in the tray", fixed overhead camera (`experiments/tray_eval.py`). Calibrated on the 25 even-numbered runs only, tested on the 25 odd-numbered ones.
 
-| Test (global fingerprint) | Result |
-| :--- | :--- |
-| Unseen good runs flagged | 5 of 25 |
-| Planted +1 / +2 / +3 s slowdown caught | 8 / 13 / 17 of 25 (at the right place: 2 / 6 / 8) |
-| Runs in a changed scene (blue distractor cube, tray moved) flagged | 31 of 50 and 9 of 20 |
+| Test | Global fingerprint | Residual fingerprint |
+| :--- | :---: | :---: |
+| Unseen good runs flagged | 5 of 25 | 4 of 25 |
+| Planted +1 / +2 / +3 s slowdown caught | 8 / 13 / 17 of 25 | 8 / 11 / 16 of 25 |
+| … at the right place | 2 / 6 / 8 | **6 / 10 / 15** |
+| Changed scene (blue distractor, tray moved) flagged | 31 of 50, 9 of 20 | 20 of 50, 0 of 20 |
 
-Clearly weaker than on the first two datasets: many catches are not at the planted slowdown, so they come from the runs' own deviations. This setup is still being analysed (residual fingerprint, causes of the false alarms); see `docs/PLAN.md`.
+* The residual fingerprint is the right choice here: its catches are almost always at the planted slowdown, and it mostly ignores the changed scenes (the job itself was done the same way).
+* The 4 flagged good runs are real deviations, not tool errors: e.g. run 11 spends 2.4 s longer in the first reach (checked on the frames).
+* Weaker than on the first dataset (+2 s: 10 of 25 vs 10 of 10), because here the cube starts at a different place in every run, so the motion itself differs between good runs. The tool fits best when runs start from the same layout, as in a production cell; with varied layouts it needs more calibration runs or one reference per layout.
 
 ## Limits
 

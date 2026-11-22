@@ -456,3 +456,16 @@ Options: `--cam`, `--fp global|residual`, `--fps`, `--alike`, `--idle`, `--min` 
 | Changed scenes flagged | 31 of 50 (fail2), 9 of 20 (fail3) |
 
 Clearly weaker than on the first two datasets: many catches are not at the planted slowdown, so they come from the runs' own deviations.
+
+**Results, residual fingerprint** (same protocol):
+
+| Test | Global | Residual |
+| :--- | :---: | :---: |
+| Unseen good runs flagged | 5 of 25 | 4 of 25 |
+| Planted +1 / +2 / +3 s caught | 8 / 13 / 17 | 8 / 11 / 16 |
+| … at the right place | 2 / 6 / 8 | 6 / 10 / 15 |
+| Changed scene flagged | 31 of 50, 9 of 20 | 20 of 50, 0 of 20 |
+
+* The residual fingerprint is right for this overhead view: catches are almost always at the planted slowdown.
+* The 4 flagged good runs (1, 11, 27, 29; 15.4–18.4 s vs median 14.4 s) are real local slowdowns of 1.2–3.4 s. Run 11 checked on the frames (`out/so101_tray_red_ep22_vs_so101_tray_red_ep11_hunks.png`): 2.4 s longer in the first reach, cube at another start position.
+* Weaker than on the first dataset because the cube start position varies a lot between runs, so good runs move differently. Lesson: fits best when runs start from the same layout (a production cell); otherwise use more calibration runs or one reference per layout.
