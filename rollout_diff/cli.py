@@ -88,13 +88,23 @@ def main(argv=None):
     fb = load_run(args.b, args.fps, args.cam)
     res = compare(fa, fb, fps=args.fps, fp=args.fp, alike=args.alike, idle=args.idle)
     floor_items = check_floor(res, floor, args.end_check) if floor else None
-    obj_items = None
+    obj_items, notes = None, []
     if args.object:
         from .objects import draw, object_items
         print(f"looking for '{args.object}' in both runs (about 0.5 s per checked frame on a laptop GPU) ...")
-        obj_items, ta, tb, _ = object_items(fa, fb, args.object, fps=args.fps, tol=args.object_tol, target=args.target)
+        msgs = []
+        obj_items, ta, tb, _ = object_items(fa, fb, args.object, fps=args.fps, tol=args.object_tol,
+                                            target=args.target, log=msgs.append)
         fa, fb = draw(fa, ta), draw(fb, tb)              # boxes in the report
+        notes += msgs
+        if not obj_items and not any("skipped" in m for m in msgs):
+            notes.append(f"object check passed: {args.object} ends "
+                         + (f"inside the {args.target}, like in A" if args.target else "where it ends in A"))
     shown, verdict = summary(res, args.min, floor_items, obj_items)
+    if verdict == "FAIL" and not floor and not any(it["kind"] == "OBJECT" for it in shown):
+        notes.append(f"failed on timing only: without a calibration (--floor), any step {args.min:g} s or more "
+                     "slower, skipped or cut short fails, and good runs of one job often differ that much. "
+                     "Learn what is normal with 'rollout-diff calibrate' on good runs")
 
     print(f"rollout-diff  A {args.a} ({len(fa) / args.fps:.1f} s)  B {args.b} ({len(fb) / args.fps:.1f} s)")
     for it in shown:
@@ -102,7 +112,9 @@ def main(argv=None):
     if not shown:
         print(f"  no differences of {args.min:g} s or more")
     print(f"Result: {verdict}")
-    note = f"calibrated on {floor['runs']} good runs" if floor else ""
+    for n in notes:
+        print(f"  note: {n}")
+    note = " · ".join(([f"calibrated on {floor['runs']} good runs"] if floor else []) + notes)
     if args.out:
         write_html(res, fa, fb, args.out, args.a, args.b, args.min, floor_items, note, obj_items)
         print(f"wrote {args.out}")
