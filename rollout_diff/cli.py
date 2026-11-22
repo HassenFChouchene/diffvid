@@ -101,10 +101,9 @@ def main(argv=None):
             notes.append(f"object check passed: {args.object} ends "
                          + (f"inside the {args.target}, like in A" if args.target else "where it ends in A"))
     shown, verdict = summary(res, args.min, floor_items, obj_items)
-    if verdict == "FAIL" and not floor and not any(it["kind"] == "OBJECT" for it in shown):
-        notes.append(f"failed on timing only: without a calibration (--floor), any step {args.min:g} s or more "
-                     "slower, skipped or cut short fails, and good runs of one job often differ that much. "
-                     "Learn what is normal with 'rollout-diff calibrate' on good runs")
+    if not floor and any(it["kind"] == "MORE TIME" and it["slower"] / args.fps >= args.min for it in shown):
+        notes.append("slower steps are listed, but they fail a run only with a calibration (good runs of one job "
+                     "often differ by 1-2 s): learn what is normal with 'rollout-diff calibrate', then use --floor")
 
     print(f"rollout-diff  A {args.a} ({len(fa) / args.fps:.1f} s)  B {args.b} ({len(fb) / args.fps:.1f} s)")
     for it in shown:

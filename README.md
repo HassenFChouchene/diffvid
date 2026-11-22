@@ -12,7 +12,7 @@ rollout-diff  A data/bb/b1#7 (7.5 s)  B data/bb/b2#5 (19.1 s)
 Result: FAIL
 ```
 
-That is a real SmolVLA policy run: it reaches the switch like the good run, then keeps working at it for 12 more seconds (checked frame by frame). The exit code is 0 for PASS and 1 for FAIL, so it can gate automatic tests.
+That is a real SmolVLA policy run: it reaches the switch like the good run, then keeps working at it for 12 more seconds (checked frame by frame). A run FAILs when it does something *different* (extra motions, skipped parts, an early end, the object in the wrong place); being only *slower* fails only with a calibration, which learns how much good runs vary. The exit code is 0 for PASS and 1 for FAIL, so it can gate automatic tests.
 
 The HTML report shows both runs side by side, kept in sync by the alignment, with a timeline of the differences:
 
