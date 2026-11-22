@@ -30,7 +30,7 @@ Physical-AI teams compare robot runs all the time ("is policy v2 better than v1,
 4. **Dynamic Time Warping** lines the runs up: every moment of B is paired with the matching moment of A, even when B is slower. The warp is limited to a band, so a real failure cannot be hidden by stretching time, and B may stop early.
 5. **Labels without an LLM:** one moment of A matched to many of B is *slower* (looks alike) or *extra* (looks different); the reverse is *faster* or *skipped*. Neighbouring labels at the same place become one line: "+11.9 s at A 7.0–7.4 s".
 6. **Calibration (optional, recommended):** `rollout-diff calibrate` learns from good runs how long every step normally takes. A step is flagged only when it is clearly outside that band (robust z-score; the threshold is the largest value any good run reaches in leave-one-out, ×1.1).
-7. **Object check (optional, `--object cube --target basket`):** the fingerprints follow the arm, so a run where the arm moves normally but the object ends up somewhere else looks fine to them. With `--object`, an open-vocabulary detector ([Grounding DINO](https://huggingface.co/IDEA-Research/grounding-dino-tiny) tiny, Apache-2.0) finds the object by name every 0.5 s, and frame by frame where it matters. Its size and shape are learned from the start of A, and only boxes like it count. B fails when the object ends outside the target (it ends inside in A) — or, without `--target`, more than 3 object sizes from where it ends in A — or when it is gone at the end. The item says when: "it arrives there at B 4.9 s", "last seen at B 4.1 s".
+7. **Object check (optional, `--object cube --target basket`):** the fingerprints follow the arm, so a run where the arm moves normally but the object ends up somewhere else looks fine to them. With `--object`, an open-vocabulary detector ([Grounding DINO](https://huggingface.co/IDEA-Research/grounding-dino-tiny) tiny, Apache-2.0) finds the object by name every 0.5 s, and frame by frame where it matters. The object is what the robot moves: at A's start, boxes that are still in the same place at A's end (the basket, the table) are ignored; the object's size and shape are learned from the rest, and only boxes like it count. B fails when the object ends outside the target (it ends inside in A) — or, without `--target`, more than 3 object sizes from where it ends in A — or when it is gone at the end. The item says when: "it arrives there at B 4.9 s", "last seen at B 4.1 s".
 
 ## Install and use
 
@@ -113,13 +113,15 @@ The cube falls off the turntable at 4.7 s and lands at 4.9 s. Without the object
 | Runs, against one good reference run | Good runs flagged | Failures flagged |
 | :--- | :---: | :---: |
 | Spinning table, `--object cube --target basket`: 24 other successes, 3 real failures | **0 of 24** | **3 of 3** |
+| Spinning table, every one of the 25 successes as the reference in turn (motion and object check together, no calibration) | **0 of 600** | **75 of 75** |
 | Tray, `--object "red cube" --target tray`: 10 good runs, and 10 runs with the tray moved and a blue distractor cube (all good) | **0 of 10**, 0 of 10 | – |
 | Tray without `--target` | 0 of 10, 10 of 10 | – |
 | Lego, `--object "lego brick"` | skipped: the brick is hidden inside the box at the end | – |
 
 * The three failures: the knocked-off cube ("arrives there at B 4.9 s"), and two runs where the cube never reaches the basket ("last seen at B 4.1 s" and "9.5 s"; checked on the frames).
 * Without `--target`, the end places are compared in the picture, so a moved tray counts as a different end. With `--target`, B passes when the object ends inside the target, wherever the target stands. The blue distractor cube was never taken for the red one.
-* Be careful with the spinning-table numbers: the rules for picking the object's box were set while looking at these runs (for "cube", the basket often scores higher than the cube inside it, and a flat strip of red tape was taken for a cube). So they are not an unseen test. The tray runs are unseen, apart from the target rule.
+* When the object check confirms the result, a video that is simply shorter does not fail: one success stops recording right after the drop, the others go on while the arm returns to rest. That difference is listed, but the run passes.
+* Be careful with the spinning-table numbers: the rules for picking the object's box were set while looking at these runs (for "cube", the basket and the turntable often score higher than the cube, a flat strip of red tape was taken for a cube, and a cube seen at an angle looks taller). So they are not an unseen test. The tray runs are unseen, apart from the target rule.
 
 ## Gallery
 

@@ -59,6 +59,7 @@ for b in runs:
     fb = run(b)
     items, *_ = objects.object_items(fa, fb, args.object, ta=ta, target=args.target)
     kind = "fail" if "fail" in Path(b).name else "ok"
+    items = [it for it in items if it["kind"] == "OBJECT"]
     flagged[kind] += bool(items)
     print(f"{Path(b).name}: {'OBJECT  ' + items[0]['text'] if items else 'pass'}", flush=True)
 n_fail = sum("fail" in Path(r).name for r in runs if r != ref)

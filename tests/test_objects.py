@@ -47,7 +47,7 @@ def moved_basket(k):                           # the basket stands further left;
 
 def test_good_run_passes():
     items, *_ = objects.object_items(fake_run(good), fake_run(good), "cube", log=lambda *_: None)
-    assert items == []
+    assert [it["kind"] for it in items] == ["OBJECT OK"]
 
 
 def test_knocked_off_found_with_landing_time():
@@ -63,13 +63,27 @@ def test_gone_found_with_last_seen():
 
 def test_target_moved_passes_only_with_target():
     a, b = fake_run(good), fake_run(moved_basket)
-    assert objects.object_items(a, b, "cube", log=lambda *_: None, target="basket")[0] == []
-    assert objects.object_items(a, b, "cube", log=lambda *_: None)[0] != []      # elsewhere in the picture
+    kinds = lambda items: [it["kind"] for it in items]
+    assert kinds(objects.object_items(a, b, "cube", log=lambda *_: None, target="basket")[0]) == ["OBJECT OK"]
+    assert kinds(objects.object_items(a, b, "cube", log=lambda *_: None)[0]) == ["OBJECT"]   # elsewhere in the picture
 
 
 def test_target_knocked_off_is_outside():
     items, *_ = objects.object_items(fake_run(good), fake_run(knocked_off), "cube", log=lambda *_: None, target="basket")
     assert len(items) == 1 and "outside the basket" in items[0]["text"] and items[0]["b_frame"] == 25
+
+
+def test_early_end_fails_unless_object_confirmed():
+    from rollout_diff.report import summary
+    res = dict(fps=10, trim_a=(0, 100), trim_b=(0, 60),       # B's video stops 3 s before A's (the return to rest)
+               items=[dict(kind="ENDS EARLY", a=[70, 99], b=None, frames=30, step=59)])
+    ok = [dict(kind="OBJECT OK", b_frame=59, text="cube ends inside the basket, like in A")]
+    assert summary(res, 1.0)[1] == "FAIL"
+    assert summary(res, 1.0, None, ok)[1] == "PASS"
+    res = dict(fps=10, trim_a=(0, 70), trim_b=(0, 100),       # the other way round: B goes on after A's end
+               items=[dict(kind="MORE TIME", a=[69, 69], b=[69, 99], slower=0, extra=30, frames=30, step=69)])
+    assert summary(res, 1.0)[1] == "FAIL"
+    assert summary(res, 1.0, None, ok)[1] == "PASS"
 
 
 if __name__ == "__main__":
@@ -78,4 +92,5 @@ if __name__ == "__main__":
     test_gone_found_with_last_seen()
     test_target_moved_passes_only_with_target()
     test_target_knocked_off_is_outside()
+    test_early_end_fails_unless_object_confirmed()
     print("ok")

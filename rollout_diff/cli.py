@@ -97,9 +97,6 @@ def main(argv=None):
                                             target=args.target, log=msgs.append)
         fa, fb = draw(fa, ta), draw(fb, tb)              # boxes in the report
         notes += msgs
-        if not obj_items and not any("skipped" in m for m in msgs):
-            notes.append(f"object check passed: {args.object} ends "
-                         + (f"inside the {args.target}, like in A" if args.target else "where it ends in A"))
     shown, verdict = summary(res, args.min, floor_items, obj_items)
     if not floor and any(it["kind"] == "MORE TIME" and it["slower"] / args.fps >= args.min for it in shown):
         notes.append("slower steps are listed, but they fail a run only with a calibration (good runs of one job "

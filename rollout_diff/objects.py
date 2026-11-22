@@ -13,11 +13,13 @@ import numpy as np
 
 # Which box is the object: score, and size and shape like the object at the start of A. Measured on the
 # spinning table: the cube in the basket scores 0.27-0.39 for "cube"; the basket (15x larger) often scores more,
-# and a flat strip of red tape (as large, 2.4x wider than high) 0.21-0.33.
+# and a flat strip of red tape (about as large) 0.21-0.33. Stretch = long side / short side of a box: the cube's
+# boxes 1.0-1.75 (seen at an angle on the turntable it looks taller, in the basket from above square), the tape's
+# 2.25-3.0, over all 28 runs.
 DETECT_MIN = 0.15     # detector boxes kept (picking happens later, so thresholds can change without re-detecting)
 MIN_SCORE = 0.25
 SIZE_RANGE = 4.0      # area within 4x of the object's
-ASPECT_RANGE = 1.6    # width/height within 1.6x of the object's
+STRETCH = 1.5         # a box may be at most 1.5x more stretched than the object at A's start (counted from 1.2)
 SETTLED = 1.0         # object sizes: within this of its final place, the object has arrived there
 
 
@@ -51,6 +53,10 @@ def detect(frames, idx, query, min_score=DETECT_MIN):
     return out
 
 
+def _stretch(w, h):
+    return np.maximum(w / h, h / w)
+
+
 class Track:
     """Boxes of one object in one run, detected on demand (every `every`-th frame first, more where needed)."""
 
@@ -59,7 +65,7 @@ class Track:
         self.cands = [np.zeros((0, 5))] * len(frames)
         self.done = np.zeros(len(frames), bool)
         self.box = np.full((len(frames), 5), np.nan)            # the picked box per frame, see pick()
-        self.shape = None                                       # (area, width/height) of the object, see pick()
+        self.shape = None                                       # (area, stretch) of the object, see pick()
         n = len(frames)
         self.fill(sorted(set(range(0, n, every)) | set(range(max(0, n - tail), n))))
 
@@ -73,12 +79,12 @@ class Track:
     def pick(self):
         """Per frame the best-scoring box that looks like the object (score, size, shape); NaN where none.
         ponytail: fixed size and shape; an object that turns a lot or comes close to the camera needs more."""
-        area, aspect = self.shape
+        area, stretch = self.shape
         self.box[:] = np.nan
         for k, c in enumerate(self.cands):
             w, h = c[:, 2] - c[:, 0], c[:, 3] - c[:, 1]
             ok = (c[:, 4] >= MIN_SCORE) & (np.abs(np.log(w * h / area)) < np.log(SIZE_RANGE)) & \
-                 (np.abs(np.log(w / h / aspect)) < np.log(ASPECT_RANGE))
+                 (_stretch(w, h) <= max(stretch, 1.2) * STRETCH)
             if ok.any():
                 self.box[k] = c[ok][np.argmax(c[ok, 4])]
         return self.box
@@ -100,6 +106,29 @@ def _inside(p, box):
     return box is not None and box[0] <= p[0] <= box[2] and box[1] <= p[1] <= box[3]
 
 
+def _iou(boxes, b):
+    """Overlap (intersection over union) of every box in `boxes` (k, >=4) with box b."""
+    w = np.clip(np.minimum(boxes[:, 2], b[2]) - np.maximum(boxes[:, 0], b[0]), 0, None)
+    h = np.clip(np.minimum(boxes[:, 3], b[3]) - np.maximum(boxes[:, 1], b[1]), 0, None)
+    area = lambda x: (x[..., 2] - x[..., 0]) * (x[..., 3] - x[..., 1])
+    return w * h / (area(boxes) + area(b) - w * h)
+
+
+def _moved_boxes(track, fps):
+    """Per checked frame of A's first 2 s, the best box that is NOT still in the same place at A's end.
+    The object is what the robot moves; for "cube", the basket and the turntable often score higher than
+    the cube at the start (spinning table: in 4 of 25 runs), but they stay where they are."""
+    end = [c for c in track.cands[-fps:] if len(c)]
+    end = np.concatenate(end) if end else np.zeros((0, 5))
+    out = []
+    for c in track.cands[:2 * fps]:
+        c = c[c[:, 4] >= MIN_SCORE]
+        moved = [b for b in c if not len(end) or _iou(end, b).max() < 0.5]
+        if moved:
+            out.append(max(moved, key=lambda b: b[4]))
+    return np.array(out)
+
+
 def object_items(fa, fb, query, fps=10, tol=3.0, log=print, ta=None, target=None):
     """Compare where `query` ends in A and in B. Returns (items, track A, track B, object size in pixels).
 
@@ -109,15 +138,16 @@ def object_items(fa, fb, query, fps=10, tol=3.0, log=print, ta=None, target=None
         (works when the target is somewhere else in B's picture). Both with the moment it got there,
         refined to single frames;
       - it is visible at the end of A but not at the end of B (with the moment it was last seen).
-    The object's size and shape are learned from A's first second, so it must be visible there (at its start)."""
+    When the check passes, one item of kind OBJECT OK says so (the outcome is confirmed; see report.summary).
+    The object's size and shape are learned from A's first 2 s (boxes that are no longer there at A's end),
+    so it must be visible there and the robot must move it in A."""
     ta, tb = ta or Track(fa, query), Track(fb, query)      # ta: A's track, to reuse it for many B
-    start = [c[np.argmax(c[:, 4])] for c in ta.cands[:fps] if len(c) and c[:, 4].max() >= MIN_SCORE]
-    if not start:                                       # A's first second: the best box is the object,
-        log(f"object check: '{query}' not found at the start of A, skipped")    # waiting alone at its start
+    start = _moved_boxes(ta, fps)
+    if not len(start):
+        log(f"object check: no '{query}' found at the start of A that A moves, skipped")
         return [], ta, tb, None
-    start = np.array(start)
     w, h = start[:, 2] - start[:, 0], start[:, 3] - start[:, 1]
-    ta.shape = tb.shape = float(np.median(w * h)), float(np.median(w / h))
+    ta.shape = tb.shape = float(np.median(w * h)), float(np.median(_stretch(w, h)))
     size = ta.shape[0] ** 0.5
     last = lambda c: c[-fps:][np.isfinite(c[-fps:, 0])]
     end_a = last(ta.centres())
@@ -140,15 +170,17 @@ def object_items(fa, fb, query, fps=10, tol=3.0, log=print, ta=None, target=None
     d = np.linalg.norm(end_b - end_a) / size
     box_a = target_box(fa, target) if target else None
     box_b = target_box(fb, target) if _inside(end_a, box_a) else None
+    ok = [dict(kind="OBJECT OK", b_frame=len(fb) - 1, text=f"{query} ends " + (
+        f"inside the {target}, like in A" if box_b is not None else f"{d:.1f} object sizes from where it ends in A"))]
     if box_b is not None:                               # A puts it into the target: B must too
         if _inside(end_b, box_b):
-            return [], ta, tb, size
+            return ok, ta, tb, size
         what = f"{query} ends outside the {target} (in A it ends inside)"
     else:
         if target:
             log(f"object check: '{target}' not found, or '{query}' not inside it in A; comparing places instead")
         if d <= tol:
-            return [], ta, tb, size
+            return ok, ta, tb, size
         what = f"{query} ends {d:.1f} object sizes away from where it ends in A"
     for _ in range(2):                                  # when did it get to its final place? (refine once)
         cb = tb.centres()

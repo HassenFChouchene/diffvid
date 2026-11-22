@@ -514,3 +514,10 @@ Clearly weaker than on the first two datasets: many catches are not at the plant
 * fail_00: "cube ends outside the basket (in A it ends inside); it arrives there at B 4.9 s" (it falls at 4.7 s). fail_01: "last seen at B 4.1 s" (picked up at 4.2 s, never placed). fail_02: "last seen at B 9.5 s". All checked on the frames.
 * The picking rules were set while looking at the spinning-table runs, so those numbers are not an unseen test; the tray numbers are, apart from the target rule.
 * `tests/test_objects.py`: the logic on made-up boxes (good, knocked off, gone, moved basket). `experiments/object_eval.py` caches the detector boxes in `data/cache/objects/`.
+
+**Follow-ups after testing pairs by hand:**
+* Without a calibration, "any step 1 s slower fails" failed 8–12 of 24 good runs. Now only doing something different fails (extra, skipped, early end, OBJECT); slower steps are listed, and judged only with `--floor`.
+* ok_14 vs ok_15 failed with ENDS EARLY: ok_15's video stops right after the drop, the others go on while the arm returns to rest. When the object check confirms the result (new item OBJECT OK), ENDS EARLY and MORE TIME at A's last frame do not fail.
+* With ok_14 as A, ok_17 lost its cube: seen at an angle on the turntable the cube's box is 0.7 wide/high, in the basket 1.2. The shape rule is now "at most 1.5x more stretched (long side / short side) than at A's start, counted from 1.2": cube boxes stretch 1.0–1.75 over all runs, the tape 2.25–3.0.
+* With ok_04, 07, 11 or 18 as A, the "cube" learned at the start was the turntable or the basket (they outscore the cube there; asking for "cube. basket." does not help, the basket is still labelled cube). The object is now the best box at A's start that is no longer in the same place at A's end (overlap < 0.5).
+* Every success as the reference in turn (25 x 27 pairs, motion and object check, no calibration): 0 of 600 good pairs fail, 75 of 75 failure pairs caught. Tray (unseen) unchanged: 0 of 10 good, 0 of 10 moved-tray runs flagged.

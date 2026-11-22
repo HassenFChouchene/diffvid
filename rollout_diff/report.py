@@ -6,7 +6,8 @@ import json
 import cv2
 
 COLORS = {"MORE TIME": "#d97706", "ENDS EARLY": "#dc2626", "SKIPPED": "#7c3aed", "LESS TIME": "#2563eb",
-          "SLOW STEP": "#b91c1c", "END DIFFERS": "#be185d", "OBJECT": "#0f766e"}
+          "SLOW STEP": "#b91c1c", "END DIFFERS": "#be185d", "OBJECT": "#0f766e",
+          "OBJECT OK": "#15803d"}
 FAILS = {"SLOW STEP", "END DIFFERS", "ENDS EARLY", "SKIPPED", "OBJECT"}
 
 
@@ -15,13 +16,18 @@ def summary(res, min_s=1.0, floor_items=None, obj_items=None):
 
     A run fails when B does something different: SKIPPED, ENDS EARLY, a MORE TIME item whose 'extra' part
     (looks different: a retry, something new) is >= min_s, or an OBJECT item (the object ends elsewhere or is
-    gone). Only being slower fails only with a calibration (SLOW STEP: outside the learned normal band), because
+    gone). When the object check confirmed the outcome (OBJECT OK), a video that is shorter than the other
+    does not fail: ENDS EARLY (B stops before A's motion after the task, e.g. the return to rest) and MORE TIME
+    at A's last frame (B goes on after A's video ends) are listed only. Only being slower fails only with a calibration (SLOW STEP: outside the learned normal band), because
     good runs of one job often differ by 1-2 s per step (spinning table, no calibration: 'any step 1 s slower
     fails' failed 8-12 of 24 good runs, this rule 1)."""
     fps, sa, sb = res["fps"], res["trim_a"][0], res["trim_b"][0]
     ta = lambda k: f"{(k + sa) / fps:.1f}"
     tb = lambda k: f"{(k + sb) / fps:.1f}"
     shown = []
+    outcome_ok = any(it["kind"] == "OBJECT OK" for it in obj_items or [])
+    a_end = res["trim_a"][1] - res["trim_a"][0] - 1                 # A's last frame on the path
+    after = lambda it: outcome_ok and it["kind"] == "MORE TIME" and it["a"][1] >= a_end
     for it in floor_items or []:
         if it["kind"] == "SLOW STEP":
             text = (f"A {it['a'][0] / fps:.1f}-{it['a'][1] / fps:.1f} s took {it['took']:.1f} s in B, "
@@ -37,23 +43,25 @@ def summary(res, min_s=1.0, floor_items=None, obj_items=None):
         if it["kind"] == "MORE TIME":
             b = f" (B {tb(it['b'][0])}-{tb(it['b'][1])} s)" if it["b"] else ""
             text = (f"+{sec:.1f} s at A {ta(a0)}-{ta(a1)} s{b}: "
-                    f"{it['slower'] / fps:.1f} s slower, {it['extra'] / fps:.1f} s extra")
+                    f"{it['slower'] / fps:.1f} s slower, {it['extra'] / fps:.1f} s extra") + (
+                "; B goes on after A's video ends, and the object check passed" if after(it) else "")
         elif it["kind"] == "ENDS EARLY":
-            text = f"B ends early: A {ta(a0)}-{ta(a1)} s not done ({sec:.1f} s)"
+            text = f"B ends early: A {ta(a0)}-{ta(a1)} s not done ({sec:.1f} s)" + (
+                "; the object check passed, so only motion after the task is missing" if outcome_ok else "")
         elif it["kind"] == "SKIPPED":
             text = f"B skips A {ta(a0)}-{ta(a1)} s ({sec:.1f} s)"
         else:
             text = f"-{sec:.1f} s at A {ta(a0)}-{ta(a1)} s (B faster)"
         shown.append(dict(it, text=text, seconds=sec))
     shown += [dict(it, seconds=0.0) for it in obj_items or []]
-    fail = any(it["kind"] in FAILS for it in shown) or \
-        any(it["kind"] == "MORE TIME" and it["extra"] / fps >= min_s for it in shown)
+    fail = any(it["kind"] in FAILS - ({"ENDS EARLY"} if outcome_ok else set()) for it in shown) or \
+        any(it["kind"] == "MORE TIME" and it["extra"] / fps >= min_s and not after(it) for it in shown)
     return shown, "FAIL" if fail else "PASS"
 
 
 def _steps(it, path, sa=0, sb=0):
     """First and last path step of an item (for the timeline)."""
-    if it["kind"] == "OBJECT":                         # untrimmed B frame
+    if it["kind"] in ("OBJECT", "OBJECT OK"):          # untrimmed B frame
         s = [n for n, p in enumerate(path) if p[1] >= it["b_frame"] - sb] or [len(path) - 1]
         return [s[0], s[0]]
     if it["kind"] in ("ENDS EARLY", "END DIFFERS"):
