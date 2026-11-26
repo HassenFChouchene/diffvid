@@ -3,3 +3,6 @@ data/
 out/
 __pycache__/
 *.egg-info/
+*.pt
+build/
+dist/

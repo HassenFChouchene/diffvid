@@ -86,6 +86,25 @@ def test_early_end_fails_unless_object_confirmed():
     assert summary(res, 1.0, None, ok)[1] == "PASS"
 
 
+def test_missing_end_in_reference_fails():
+    items, *_ = objects.object_items(fake_run(gone), fake_run(good), "cube", log=lambda *_: None)
+    assert [it["kind"] for it in items] == ["OBJECT"] and "bad reference" in items[0]["text"]
+
+
+def test_different_color_object_fails():
+    a = fake_run(good)
+    b = fake_run(good)
+    a[:, 62:98, 232:268] = (20, 120, 230)    # blue cube in A
+    b[:, 62:98, 232:268] = (30, 200, 70)     # green cube in B
+    items, *_ = objects.object_items(a, b, "cube", log=lambda *_: None, target="basket")
+    assert [it["kind"] for it in items] == ["OBJECT"] and "color differs" in items[0]["text"]
+    # Same color under slightly different brightness still passes
+    b2 = fake_run(good)
+    b2[:, 62:98, 232:268] = (15, 100, 195)   # darker blue cube in B
+    items2, *_ = objects.object_items(a, b2, "cube", log=lambda *_: None, target="basket")
+    assert [it["kind"] for it in items2] == ["OBJECT OK"]
+
+
 if __name__ == "__main__":
     test_good_run_passes()
     test_knocked_off_found_with_landing_time()
@@ -93,4 +112,6 @@ if __name__ == "__main__":
     test_target_moved_passes_only_with_target()
     test_target_knocked_off_is_outside()
     test_early_end_fails_unless_object_confirmed()
+    test_missing_end_in_reference_fails()
+    test_different_color_object_fails()
     print("ok")

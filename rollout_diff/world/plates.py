@@ -1,0 +1,278 @@
+"""Stage 1: robot masks and robot-free start / end plates per video."""
+import cv2
+import numpy as np
+
+from .config import HALO_FRAC, ROBOT_LEFT_CHECK, SCENE_PIECE_SAME
+from .models import _gdino, _sam2
+
+
+def _sample_indices(n):
+    """9 frames: 4 across opening 34% (for start_plate) + 5 across closing 28% (for end_plate)."""
+    if n <= 9:
+        return np.arange(n, dtype=int)
+    h1 = [0, max(1, int(0.08 * (n - 1))), max(1, int(0.20 * (n - 1))), max(1, int(0.34 * (n - 1)))]
+    h2 = [int(0.72 * (n - 1)), int(0.82 * (n - 1)), int(0.90 * (n - 1)),
+          max(0, n - 4), n - 1]
+    return np.array(sorted(set(h1 + h2)), dtype=int)
+
+
+def _still_mask(frames, idx):
+    """Per sampled frame: (H, W) bool True where pixels are locally still (prevents motion-blur ghosts)."""
+    n = len(frames)
+    out = []
+    for k in idx:
+        f = frames[k].astype(np.float32)
+        d = np.zeros(f.shape[:2], np.float32)
+        if k > 0:
+            d = np.maximum(d, np.abs(f - frames[k - 1].astype(np.float32)).mean(-1))
+        if k < n - 1:
+            d = np.maximum(d, np.abs(f - frames[k + 1].astype(np.float32)).mean(-1))
+        d = cv2.blur(d, (7, 7))
+        out.append(d < 7.5)
+    return np.stack(out)
+
+
+def _frame_motion_envelope(frames):
+    """Exposure-invariant per-pixel high-percentile frame-to-frame motion across the video."""
+    n = len(frames)
+    step = max(1, n // 35)
+    sub = frames[::step].astype(np.float32)
+    if len(sub) < 2:
+        return np.zeros(frames.shape[1:3], np.float32)
+    df = np.diff(sub, axis=0)
+    df -= np.median(df, axis=(1, 2), keepdims=True)
+    mag = np.abs(df).mean(-1)
+    return np.percentile(mag, 92, axis=0)
+
+
+def _scene_like_frame0(m, img, f0, m0):
+    """True if SAM mask piece m mostly lies where frame 0 had no robot and still looks like frame 0 there: a static
+    thing SAM added to the robot (the tray holding the placed cube), not a robot part. Unmasking such pixels is
+    harmless (they look like the scene), while masking them hid the placed cube in the end plate."""
+    judge = m & ~m0
+    n = int(judge.sum())
+    if n < 50 or n < 0.5 * m.sum():
+        return False
+    same = np.abs(img.astype(np.int16) - f0)[judge].max(-1) < 18
+    return float(same.mean()) >= SCENE_PIECE_SAME
+
+
+def _guard_robot_dropouts(masks, raw_masks, frames, idx):
+    """Guard against single-frame Grounding DINO dropouts WITHOUT throwing away frames where the robot
+    cleanly retracted off-screen (e.g. vifailback end frames with zero arm in view).
+    Marks a low-coverage frame `i` (`cov < 0.015`) as a dropout (`masks[i] = True`) ONLY if:
+      (a) it is sandwiched between two frames that both clearly contain the robot, OR
+      (b) inside the nearest robot frame's un-dilated core, frame `i` still looks like that robot
+          (mean |diff| < 20 after cancelling global exposure shift) — meaning the arm stayed on screen.
+    Off by default (ROBOT_LEFT_CHECK): the arm moves between sampled frames, so (b) often calls a missed arm
+    'gone' and pastes it into the plate (tray good runs flagged 3 -> 6 of 8). The default is the plain rule: in a video
+    where the robot is usually seen, a frame with almost no robot is a detector dropout."""
+    masks = masks.copy()
+    covs = masks.reshape(len(masks), -1).mean(1)
+    if not ROBOT_LEFT_CHECK:
+        if covs.max() >= 0.05 and np.median(covs) >= 0.03:
+            masks[covs < 0.015] = True
+        return masks
+    good_idx = [j for j, c in enumerate(covs) if c >= 0.03]
+    if covs.max() >= 0.05 and len(good_idx) >= 2:
+        for i in range(len(masks)):
+            if covs[i] >= 0.015:
+                continue
+            if (0 < i < len(masks) - 1) and (covs[i - 1] >= 0.03) and (covs[i + 1] >= 0.03):
+                masks[i] = True
+                continue
+            j = min(good_idx, key=lambda g: abs(g - i))
+            core = raw_masks[j] if raw_masks[j].any() else masks[j]
+            if not core.any():
+                continue
+            fi = frames[idx[i]].astype(np.float32)
+            fj = frames[idx[j]].astype(np.float32)
+            d_glob = np.median(fi - fj, axis=(0, 1))
+            if float(np.abs((fi - d_glob) - fj)[core].mean()) < 20.0:
+                masks[i] = True
+    return masks
+
+
+def _detect_robot_masks(frames, idx, run_motion):
+    """Per sampled frame: (H, W) bool mask of the robot arm (GroundingDINO + SAM 2.1 + adaptive filter)."""
+    import torch
+    gd_proc, gd_mod = _gdino()
+    s2_proc, s2_mod = _sam2()
+    h, w = frames.shape[1:3]
+    hw = float(h * w)
+    prompt = "robot arm. robotic gripper."
+    # Balance dilation (~4.4% of min-dim) to absorb gripper contours/shadows on dark & bimanual arms
+    # while still keeping placed objects visible (and `_achieved_in_raw_end` rescues parked-gripper placements).
+    k_dil = max(7, int(round(min(h, w) * 0.044)) | 1)
+    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_dil, k_dil))
+    use_amp = gd_mod.device.type == "cuda"
+
+    # Pass 1: collect candidate boxes across all sampled frames and calibrate adaptive confidence threshold
+    frame_cands = []
+    all_top_scores = []
+    for k in idx:
+        img = frames[k]
+        inp = gd_proc(images=[img], text=[prompt], return_tensors="pt",
+                      size={"shortest_edge": 384, "longest_edge": 560}).to(gd_mod.device)
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            out_gd = gd_mod(**inp)
+        res = gd_proc.post_process_grounded_object_detection(
+            out_gd, inp.input_ids, threshold=0.18, text_threshold=0.18, target_sizes=[(h, w)]
+        )[0]
+        raw_boxes = res["boxes"].cpu().numpy()
+        raw_scores = res["scores"].cpu().numpy()
+        cands = []
+        for b, sc in sorted(zip(raw_boxes, raw_scores), key=lambda x: -x[1]):
+            x0, y0, x1, y1 = [int(np.clip(round(v), 0, lim)) for v, lim in zip(b, (w, h, w, h))]
+            if x1 <= x0 or y1 <= y0:
+                continue
+            area_frac = ((x1 - x0) * (y1 - y0)) / hw
+            if area_frac < 0.012 or area_frac > 0.60:
+                continue
+            # Require genuine arm motion across the box (rejects static baskets/bins brushed by arm)
+            mot_p85 = float(np.percentile(run_motion[y0:y1, x0:x1], 85))
+            mot_mean = float(run_motion[y0:y1, x0:x1].mean())
+            if mot_p85 < 5.0 or mot_mean < 3.5:
+                continue
+            cands.append((float(sc), [float(x0), float(y0), float(x1), float(y1)]))
+        if cands:
+            all_top_scores.append(cands[0][0])
+        frame_cands.append(cands)
+
+    # Adaptive per-video threshold: high when robot is visually obvious (rejects pitchers/props),
+    # gentler on dark/3D-printed arms so grippers are never missed.
+    ref_sc = float(np.percentile(all_top_scores, 85)) if all_top_scores else 0.35
+    score_thr = max(0.21, min(0.36, 0.58 * ref_sc))
+
+    masks, raw_masks = [], []
+    f0, m0 = frames[idx[0]].astype(np.int16), None      # frame 0 and its robot mask judge later pieces
+    for k, cands in zip(idx, frame_cands):
+        img = frames[k]
+        kept = [bx for sc, bx in cands if sc >= score_thr][:4]
+        rmask = np.zeros((h, w), dtype=bool)
+        if kept:
+            sinp = s2_proc(images=img, input_boxes=[kept], return_tensors="pt").to(s2_mod.device)
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                sout = s2_mod(**sinp, multimask_output=True)
+            pm = s2_proc.post_process_masks(sout.pred_masks.float().cpu(), sinp["original_sizes"])[0]
+            ious = sout.iou_scores.float().cpu()[0]
+            for bi in range(pm.shape[0]):
+                bx = kept[bi]
+                b_area = max(1.0, (bx[2] - bx[0]) * (bx[3] - bx[1]))
+                # Union all valid high-IoU SAM2 masks (captures whole articulated arm + gripper + base,
+                # not just one sub-link that leaves arm slivers in the plate).
+                got_any = False
+                for mi in np.argsort(-ious[bi].numpy()):
+                    m = pm[bi, mi].numpy() > 0
+                    if m0 is not None and _scene_like_frame0(m, img, f0, m0):
+                        continue
+                    m_area = float(m.sum())
+                    if m_area <= 0.48 * hw and m_area <= 1.25 * b_area:
+                        if float(ious[bi, mi]) >= 0.65 or not got_any:
+                            rmask |= m
+                            got_any = True
+
+        raw_masks.append(rmask)
+        rmask_dil = cv2.dilate(rmask.astype(np.uint8), kern, iterations=1) > 0
+        masks.append(rmask_dil)
+        if m0 is None and k == idx[0] and kept:          # only a real frame-0 detection may judge later pieces:
+            m0 = rmask_dil                               # if frame 0 missed the robot, it looks like 'scene'
+
+    return _guard_robot_dropouts(np.stack(masks), np.stack(raw_masks), frames, idx)
+
+
+def _normalize_lab_white_balance(start_img, end_img, valid_mask):
+    """Align global Lab (L, a*, b*) offset of end_img to start_img over the quietest 50% of valid pixels.
+    Cancels camera auto-exposure & auto-white-balance tint shifts (e.g. green->pink) without distorting objects."""
+    if valid_mask.sum() < 200:
+        return end_img
+    ls = cv2.cvtColor(start_img, cv2.COLOR_RGB2LAB).astype(np.float32)
+    le = cv2.cvtColor(end_img, cv2.COLOR_RGB2LAB).astype(np.float32)
+    diff = np.linalg.norm(ls - le, axis=-1)
+    thr = float(np.percentile(diff[valid_mask], 55))
+    quiet = valid_mask & (diff <= max(thr, 3.0))
+    if quiet.sum() < 100:
+        quiet = valid_mask
+    # Additive median shift in perceptual Lab space (handles both brightness and WB tint cleanly)
+    dL = float(np.clip(np.median(ls[..., 0][quiet] - le[..., 0][quiet]), -18.0, 18.0))
+    da = float(np.clip(np.median(ls[..., 1][quiet] - le[..., 1][quiet]), -10.0, 10.0))
+    db = float(np.clip(np.median(ls[..., 2][quiet] - le[..., 2][quiet]), -10.0, 10.0))
+    if abs(dL) < 1.5 and abs(da) < 1.0 and abs(db) < 1.0:
+        return end_img
+    le[..., 0] = np.clip(le[..., 0] + dL, 0, 255)
+    le[..., 1] = np.clip(le[..., 1] + da, 0, 255)
+    le[..., 2] = np.clip(le[..., 2] + db, 0, 255)
+    return cv2.cvtColor(le.astype(np.uint8), cv2.COLOR_LAB2RGB)
+
+
+def build_plates(frames, use_robot_mask=True, mask_model=None):
+    """Build clean per-pixel uncovered start_plate and end_plate (K=1 earliest/latest clean pixel).
+    When `mask_model` is provided (a trained robot cut-out model), Grounding DINO + SAM 2.1 are skipped."""
+    n, h, w = frames.shape[:3]
+    idx = _sample_indices(n)
+    samp = frames[idx]
+    run_motion = _frame_motion_envelope(frames)
+    still = _still_mask(frames, idx)
+    if not use_robot_mask:
+        rmasks = np.zeros((len(idx), h, w), dtype=bool)
+    elif mask_model is not None:
+        raw = mask_model(frames, idx, run_motion)
+        k_dil = max(7, int(round(min(h, w) * 0.044)) | 1)
+        kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_dil, k_dil))
+        rmasks = np.stack([cv2.dilate(m.astype(np.uint8), kern, iterations=1) > 0 for m in raw])
+    else:
+        rmasks = _detect_robot_masks(frames, idx, run_motion)
+
+    # Moving pixels right next to the robot are motion blur, shadow or cable: never fill a plate with them
+    k_halo = max(7, int(round(min(h, w) * HALO_FRAC)) | 1)
+    halo = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_halo, k_halo))
+    near = np.stack([cv2.dilate(m.astype(np.uint8), halo) > 0 for m in rmasks])
+
+    half = max(1, (n - 1) // 2)
+    s_pos = [i for i, k in enumerate(idx) if k <= half] or [0]
+    e_pos = [i for i, k in enumerate(idx) if k >= half] or [len(idx) - 1]
+
+    def _pick_first_clean(positions, from_end=False):
+        """Per pixel, pick the SINGLE earliest (start) or latest (end) still robot-free observation."""
+        order = list(reversed(positions)) if from_end else list(positions)
+        plate = np.zeros((h, w, 3), np.uint8)
+        got = np.zeros((h, w), dtype=bool)
+        for strict in (True, False):
+            for p in order:
+                ok = (still[p] & ~rmasks[p] if strict else ~near[p]) & (~got)
+                if ok.any():
+                    plate[ok] = samp[p][ok]
+                    got[ok] = True
+            if got.all():
+                break
+        return plate, got
+
+    start_plate, has_start = _pick_first_clean(s_pos, from_end=False)
+    end_plate, has_end = _pick_first_clean(e_pos, from_end=True)
+
+    # Permanent robot base/fixture (never uncovered in >=92% of sampled frames) is never comparable world,
+    # while pick/place zones cleanly uncovered at both start and end stay valid.
+    robot_cov = rmasks.mean(axis=0).astype(np.float32)
+    valid_world = has_start & has_end & (robot_cov < 0.92)
+    valid_world = cv2.erode(valid_world.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+
+    # Cancel global camera auto-exposure & auto-white-balance shifts between start and end
+    end_plate = _normalize_lab_white_balance(start_plate, end_plate, valid_world)
+
+    # Zero-cliff fill: non-valid pixels get identical RGB in start & end so DINOv2 sees zero fake edges
+    fallback = frames[0]
+    fill = np.where(has_start[..., None], start_plate, np.where(has_end[..., None], end_plate, fallback))
+    inv = ~valid_world
+    start_clean = start_plate.copy()
+    end_clean = end_plate.copy()
+    start_clean[inv] = fill[inv]
+    end_clean[inv] = fill[inv]
+
+    return dict(
+        start_plate=start_clean,
+        end_plate=end_clean,
+        valid_world=valid_world,
+        robot_cov=robot_cov,
+        raw_start=frames[0],
+        raw_end=frames[-1],
+    )

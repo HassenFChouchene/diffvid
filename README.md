@@ -1,59 +1,122 @@
+<div align="center">
+
 # rollout-diff
 
-**A git diff for robot runs.** Give it two videos of the same robot job — a good run and a new one — and it tells you, in plain words, what changed: where the new run is slower, where it does something extra (a retry), what it skips, whether it stops early — and, if you name the object, whether it ends where it should.
+**A git diff for robot runs.**
 
-![rollout-diff: two policy runs side by side, walked along the alignment](docs/demo.gif)
+Two videos of the same robot job in, the differences out, in plain words:<br>
+what moved, what is missing, what appeared, when the object was dropped, and where the new run is slower.
+
+![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab)
+![no LLM, no VLM](https://img.shields.io/badge/no-LLM%20%2F%20VLM-2ea44f)
+![no training needed](https://img.shields.io/badge/training-not%20needed-2ea44f)
+![models Apache-2.0](https://img.shields.io/badge/models-Apache--2.0-blue)
+![input mp4 or LeRobot](https://img.shields.io/badge/input-mp4%20%7C%20LeRobot-orange)
+
+<img src="docs/world_spin_cube_falls.gif" width="640" alt="A good run and a failed run side by side: the cube falls off, SAM 2.1 follows it to the table, the basket stays empty">
+
+<sub>A good run (A) and a failed run (B) of the same job. In B the cube is knocked off the turntable:
+rollout-diff follows it as it falls (slow motion), marks where it lands, and marks the basket that stays empty.</sub>
+
+</div>
 
 ```text
-$ rollout-diff "data/bb/b1#7" "data/bb/b2#5" --floor floor_bb.json --out report.html
-rollout-diff  A data/bb/b1#7 (7.5 s)  B data/bb/b2#5 (19.1 s)
-  SLOW STEP   A 4.4-7.4 s took 14.7 s in B, normally 3.0 +/- 0.10 s
-  MORE TIME   +11.9 s at A 7.0-7.4 s (B 6.7-19.0 s): 2.6 s slower, 9.3 s extra
-Result: FAIL
+$ rollout-diff good.mp4 failed.mp4 --world-diff --out report.html
+  MISSING OUTCOME  world change in A (appeared, 21 cells) did not happen in B
+  EXTRA CHANGE     extra world change in B (appeared, 22 cells) absent in A (starts around B 5.2 s)
+  MID-RUN DIFF     B: leaves its spot at 4.8 s, in view to the end
+  LESS TIME        -3.3 s at A 8.9-12.3 s (B faster)
 ```
 
-That is a real SmolVLA policy run: it reaches the switch like the good run, then keeps working at it for 12 more seconds (checked frame by frame). A run FAILs when it does something *different* (extra motions, skipped parts, an early end, the object in the wrong place); being only *slower* fails only with a calibration, which learns how much good runs vary. The exit code is 0 for PASS and 1 for FAIL, so it can gate automatic tests.
+## What it finds
 
-The HTML report shows both runs side by side, kept in sync by the alignment, with a timeline of the differences:
+| | |
+| :---: | :---: |
+| ![The cube is lost on the way](docs/world_spin_dropped.gif) | ![Coffee spilled next to the glass](docs/world_coffee_spill.gif) |
+| **Dropped on the way.** The cube flies out of the picture; B loses it at 5.7 s → `OBJECT LOST` + `MISSING OUTCOME` | **A spill.** Coffee lands next to the glass → `EXTRA CHANGE`; the glass itself is "same result" |
+| ![Two good runs: no difference](docs/world_spin_good_pair.gif) | ![Timing: the block is never carried to the basket](docs/spin_fail01.gif) |
+| **Two good runs.** The arm moves differently and the cube lands a bit elsewhere: **no difference reported** | **Timing.** B never carries the block to the basket → `SKIPPED`, at the right second |
+
+| Item | Meaning |
+| :--- | :--- |
+| `MISSING OUTCOME` | something the good run achieved in the world never happens in B (the cube never reaches the basket) |
+| `EXTRA CHANGE` | something changes in B that the good run does not change (a spill, an object left on the table) |
+| `WRONG PLACE` | the same kind of change, but on another surface or far away |
+| `OBJECT LOST` | an object B picked up disappears before the end, with the moment it was last seen |
+| `MID-RUN DIFF` | for information: when an object left its spot in B, followed with SAM 2.1 to where it ends |
+| `SAME OUTCOME` | the same result, just a bit shifted: listed for information, never an alarm |
+| `MORE TIME` / `LESS TIME` / `SKIPPED` / `ENDS EARLY` | timing: where B is slower, faster, skips a part or stops early |
+
+## Why it is different
+
+* **It compares what each run changed in the world, with the robot cut out.** Comparing frames directly raises an alarm every time the arm is 3 cm to the left. rollout-diff removes the robot, takes what each run changed between start and end, and pairs A's changes with B's one to one. "The same cube, 5 % of the picture further left" is the same result, not a difference.
+* **Nothing to train, no language model.** Open models only (DINOv2, Grounding DINO tiny, SAM 2.1 small, all Apache-2.0) plus plain geometry: it runs on any robot without data collection.
+* **It says *when*.** Dynamic time warping lines the two runs up, so every item comes with the second it happens in A and in B, and the HTML report plays both runs in sync.
+* **Normal variation is learned from good runs, not guessed.** Give it a few more good runs (`--also`): a change counts only if most good runs make it, and an extra change in B only if no good run makes it.
+* **Honest about its limits.** Moving or wrist cameras are detected and refused, and the numbers below include the setups where it does not work well yet.
+
+## Quick start
+
+Needs Python 3.10+ and a CUDA GPU. Models are downloaded on the first run (DINOv2 via `torch.hub`, Grounding DINO and SAM 2.1 via Hugging Face).
+
+```bash
+git clone https://github.com/HassenFChouchene/diffvid && cd diffvid
+pip install -e ".[world]"
+
+# what changed in the world, plus timing
+rollout-diff good.mp4 new.mp4 --world-diff --out report.html
+
+# better: several good runs, so normal variation between good runs is not reported
+rollout-diff good.mp4 new.mp4 --world-diff --also good2.mp4 good3.mp4 --out report.html
+
+# a LeRobot dataset: folder#episode and the camera name
+rollout-diff "data/my_dataset#0" "data/my_dataset#12" --cam top --world-diff --out report.html
+
+# timing only (faster, no robot cut-out)
+rollout-diff good.mp4 new.mp4 --out report.html --json diff.json
+```
+
+The HTML report shows both runs side by side, in sync, with a timeline and a heatmap of every difference:
 
 ![HTML report](docs/report.png)
 
-## Why
-
-Physical-AI teams compare robot runs all the time ("is policy v2 better than v1, and where?"), and factories chase cycle time ("which motion got 2 s slower?"). Video tools for factories exist but are closed and built for human workstations; robot learning papers line runs up inside their own evaluations, but there was no open tool for it. Learned policies never repeat exactly, so their logs are hard to compare — video works for any robot.
-
 ## How it works
 
-1. **Frames** at 10 fps from a video file or a [LeRobot](https://github.com/huggingface/lerobot) dataset episode.
-2. **Fingerprints** per frame from DINOv2-small: the global token (`--fp global`), or the patch tokens minus the static scene (`--fp residual`) when the robot is small in the picture and the scene would dominate.
-3. **Still frames** at the start and end are trimmed (robots wait different times before moving).
-4. **Dynamic Time Warping** lines the runs up: every moment of B is paired with the matching moment of A, even when B is slower. The warp is limited to a band, so a real failure cannot be hidden by stretching time, and B may stop early.
-5. **Labels without an LLM:** one moment of A matched to many of B is *slower* (looks alike) or *extra* (looks different); the reverse is *faster* or *skipped*. Neighbouring labels at the same place become one line: "+11.9 s at A 7.0–7.4 s".
-6. **Calibration (optional, recommended):** `rollout-diff calibrate` learns from good runs how long every step normally takes. A step is flagged only when it is clearly outside that band (robust z-score; the threshold is the largest value any good run reaches in leave-one-out, ×1.1).
-7. **Object check (optional, `--object cube --target basket`):** the fingerprints follow the arm, so a run where the arm moves normally but the object ends up somewhere else looks fine to them. With `--object`, an open-vocabulary detector ([Grounding DINO](https://huggingface.co/IDEA-Research/grounding-dino-tiny) tiny, Apache-2.0) finds the object by name every 0.5 s, and frame by frame where it matters. The object is what the robot moves: at A's start, boxes that are still in the same place at A's end (the basket, the table) are ignored; the object's size and shape are learned from the rest, and only boxes like it count. B fails when the object ends outside the target (it ends inside in A) — or, without `--target`, more than 3 object sizes from where it ends in A — or when it is gone at the end. The item says when: "it arrives there at B 4.9 s", "last seen at B 4.1 s".
-
-## Install and use
-
-Needs Python 3.10+, a CUDA GPU, and internet on the first run (DINOv2 weights via `torch.hub`; Grounding DINO via Hugging Face for `--object`).
-
-```bash
-pip install -e .            # or  pip install -e ".[objects]"  for --object
-
-# compare two runs (video files, or LeRobot folder#episode)
-rollout-diff good.mp4 new.mp4 --out report.html --json diff.json
-rollout-diff "data/bb/b1#7" "data/bb/b2#5" --cam top --fp residual --out report.html
-
-# learn "normal" from good runs of the same job, then compare against it
-rollout-diff calibrate REF GOOD1 GOOD2 GOOD3 ... --out floor.json
-rollout-diff REF NEW --floor floor.json --out report.html
-
-# also check where the object ends (about 20 s more per run on a laptop GPU)
-rollout-diff good.mp4 new.mp4 --object cube --target basket --out report.html
+```text
+                ┌─ timing ─ DINOv2 fingerprint per frame ─► dynamic time warping ─► slower · faster · skipped · ends early
+ run A, run B ──┤
+                └─ world ── robot cut out per frame (Grounding DINO + SAM 2.1)
+                            ─► a start and an end picture of the world without the robot, per run
+                            ─► what changed in each run (DINOv2 features + colour, shadows damped)
+                            ─► A's changes paired one to one with B's (look, size, surroundings, position)
+                            ─► missing · extra · wrong place · same result (shifted)
+                            ─► objects that left their spot followed with SAM 2.1 video ─► dropped at t
 ```
 
-Main options: `--cam` (camera of a LeRobot dataset), `--fp global|residual`, `--min` (hide items shorter than this, default 1 s), `--alike` (when matched frames count as alike; set by `--floor`), `--end-check` (experimental, see below), `--object` / `--target` (object check: name the object simply, e.g. `cube`, and leave out its colour if it varies between runs).
+1. **Robot cut-out.** Grounding DINO finds "robot arm / gripper", SAM 2.1 cuts it out; pieces that stay still and look like the empty scene (a tray, a bin) are given back to the world. Spots the robot covers all the time are marked "not comparable".
+2. **Start and end picture.** Per pixel, the earliest and the latest view without the robot. Light and white-balance drift between start and end is cancelled.
+3. **What changed.** Start vs end picture on a 32 × 32 grid, with DINOv2 features and colour; soft shadows and faint marks near the robot are damped. Each connected group of changed cells is one change, labelled appeared, vanished or altered.
+4. **Pairing.** A's changes and B's changes are paired one to one (Hungarian matching) by how they look before and after, their size, the surface around them and their position. Paired and close: same result. Paired but on another surface: wrong place. Left over in A: missing. Left over in B: extra.
+5. **When.** Each item gets the moment it starts (where the picture starts to change), and objects that leave their spot are followed with SAM 2.1 video: "lost from view at 5.7 s" when B loses it clearly earlier than A does.
+6. **Timing** (from version 0.1): DINOv2 fingerprints per frame, still frames trimmed, then banded dynamic time warping; one moment of A matched to many of B is slower, the reverse faster or skipped.
 
-## Results (all measured, nothing tuned on the test runs)
+## How well it works
+
+All numbers are measured with one setting for every job (no tuning per job). "Thresholds set here" means the rules were adjusted while looking at these runs, so they are not an unseen test.
+
+| Setup | Failures with a visible result caught | Good runs with something reported |
+| :--- | :---: | :---: |
+| Spinning table, pick the block into the basket (thresholds set here) | **3 of 3** | **0 of 14** |
+| Pouring coffee, [BotFails](https://huggingface.co/datasets/kantine/BotFails) (thresholds set here) | **15 of 15** | 3 of 13 (2 of 13 with 3 good runs) |
+| Changed scene in a fixed cell: extra object, moved tray (unseen) | **20 of 20** | – |
+| Lego, busybox switch, buttons (unseen, good runs) | – | **0 of 23** |
+| Household and tabletop data, a different layout in every run: ViFailback, MolmoAct, SO-101 (unseen, 3 good runs) | about 85 of 100 | about half |
+
+**Read it like this:** rollout-diff works well where the setup is the same in every run, as in a robot cell, and it is a useful regression check there. When every good run starts with a different layout, two good runs really do differ, and it reports those differences; give it more good runs (`--also`) so normal variation is covered. Failures that leave nothing behind in the world (a button pressed at the wrong time) show only in the timing items.
+
+<details>
+<summary><b>Timing results (from version 0.1)</b></summary>
 
 **1. Human-driven robot** — `lerobot/svla_so101_pickplace`, 50 runs of "put the lego brick into the box", side camera.
 
@@ -64,100 +127,92 @@ Main options: `--cam` (camera of a LeRobot dataset), `--fp global|residual`, `--
 | Same 10 runs with a smooth slowdown planted in the middle | **+2 s: 10 of 10**, always at the right place · +1 s: 3 of 10 · +0.5 s and +0.3 s: 0 of 10 |
 | `rollout-diff calibrate` on the 39 runs, then the 10 unseen runs | 9 of 10 PASS (the 10th: one 3 s step took 3.7 s, normally 2.9 ± 0.15 s) |
 
-A person's timing varies by about ±0.15 s per second of task, and some good runs hesitate for up to a second, so slowdowns under about 1 s are inside normal behaviour here. The operator also got slower over the session (median run 5.9 s in the first 10 episodes, 7.7 s in the last 10): test runs must be spread over the whole session, or the tool correctly flags the drift.
+A person's timing varies by about ±0.15 s per second of task, and some good runs hesitate for up to a second, so slowdowns under about 1 s are inside normal behaviour here.
 
 **2. Real AI-policy runs** — `villekuosmanen/eval_busybox_left_toggle_up_smolvla_*`, SmolVLA at checkpoint 10 000 and 20 000, "turn the left toggle switch up", 58 runs, top camera.
 
-* The global fingerprint failed in this view (the busybox fills the picture; the token changes only 0.004–0.01 per frame) — the residual fingerprint fixed it.
+* The global fingerprint failed in this view (the busybox fills the picture) — the residual fingerprint (`--fp residual`) fixed it.
 * It finds retries: fastest vs longest run → "+20 s extra at the switch", confirmed on the frames.
-* With a calibration from 6 short runs: a short run of the other checkpoint PASSes; long runs FAIL with the step and the extra seconds named.
-* Checkpoint 10 000 vs 20 000 against one reference run: median run 13.7 s vs 11.6 s, runs with ≥ 1 s of retries 45 % vs 38 %. The newer checkpoint looks a little better, but with 29 runs each that is not convincing — the recording session mattered more (same checkpoint: about 8 s runs at 10:30, about 19 s at 11:12).
+* Checkpoint 10 000 vs 20 000: median run 13.7 s vs 11.6 s, runs with ≥ 1 s of retries 45 % vs 38 %; the recording session mattered more than the checkpoint.
 
-**3. End-state check (experimental, `--end-check`)** — compares B's final view with A's on the patches where A's task changed the scene (first vs last frame). On the lego runs: all 10 unseen real ends pass, but only 5 of 10 synthetic "brick never moved" ends are caught. On the busybox runs it cannot work: the gripper still covers the switch when recording stops. A dependable success check needs object-level detection.
-
-**4. A third setup: harder** — `anuma/so101_tray_red`, 50 human runs of "pick up the red cube and place it in the tray", fixed overhead camera (`experiments/tray_eval.py`). Calibrated on the 25 even-numbered runs only, tested on the 25 odd-numbered ones.
+**3. A harder setup** — `anuma/so101_tray_red`, 50 human runs, fixed overhead camera; the cube starts at a different place in every run.
 
 | Test | Global fingerprint | Residual fingerprint |
 | :--- | :---: | :---: |
 | Unseen good runs flagged | 5 of 25 | 4 of 25 |
 | Planted +1 / +2 / +3 s slowdown caught | 8 / 13 / 17 of 25 | 8 / 11 / 16 of 25 |
 | … at the right place | 2 / 6 / 8 | **6 / 10 / 15** |
-| Changed scene (blue distractor, tray moved) flagged | 31 of 50, 9 of 20 | 20 of 50, 0 of 20 |
 
-* The residual fingerprint is the right choice here: its catches are almost always at the planted slowdown, and it mostly ignores the changed scenes (the job itself was done the same way).
-* The 4 flagged good runs are real deviations, not tool errors: e.g. run 11 spends 2.4 s longer in the first reach (checked on the frames).
-* Weaker than on the first dataset (+2 s: 10 of 25 vs 10 of 10), because here the cube starts at a different place in every run, so the motion itself differs between good runs. The tool fits best when runs start from the same layout, as in a production cell; with varied layouts it needs more calibration runs or one reference per layout.
+**4. Real failures on plain mp4 files** — `ewinchell07/so101-spinning-table-*`, 25 successes and 3 real failures, head camera. Timing alone catches 2 of 3 failures (one skips the carry, one is slow at the grasp) and flags 3 of 12 unseen successes; the run that knocks the block off the table moves normally and is only caught by looking at the world (`--world-diff`, or `--object cube --target basket`).
 
-**5. Real failures, on plain mp4 files** — `ewinchell07/so101-spinning-table-success-head-wrist` (25 successes) and `-failures` (3 real failures), "pick the block off the spinning table and put it in the basket", head camera. The runs were exported as ordinary `.mp4` files (`experiments/export_mp4.py`) and checked with the `rollout-diff` command only (`experiments/spin_eval.sh`): calibrated on the 13 even-numbered successes, tested on the other 12 successes and the 3 failures.
-
-| Test | Global fingerprint | Residual fingerprint |
-| :--- | :---: | :---: |
-| Unseen successes flagged | 3 of 12 | 4 of 12 |
-| **Real failures caught** | **2 of 3** | 0 of 3 |
-
-* Caught: one failure skips the carry-to-basket part ("SKIPPED: B skips A 6.1–7.9 s", animation below); another is slow at the grasp.
-* Missed: the run that knocks the block off the table. The arm's motion looked normal; only the outcome was wrong, and the experimental end-state check did not catch it either. The object check (section 6) catches it.
-* The 3 flagged successes are real deviations (a slow grasp, a run recorded 3.3 s shorter), but they show the price: on this small set, catching failures by motion alone costs false alarms. Only 3 labelled failures exist in public data for this setup, so these numbers are indicative, not proof.
-
-**6. Object check: where does the object end up?** (`--object`, `--target`) The run that section 5 missed, checked with the object check:
-
-```text
-$ rollout-diff data/spin/mp4/ok_00.mp4 data/spin/mp4/fail_00.mp4 --object cube --target basket
-  LESS TIME   -3.3 s at A 8.9-12.3 s (B faster)
-  OBJECT      cube ends outside the basket (in A it ends inside); it arrives there at B 4.9 s
-Result: FAIL
-```
-
-The cube falls off the turntable at 4.7 s and lands at 4.9 s. Without the object check, the only trace was the arm going home early at 6.6 s ("B faster"), which does not fail a run.
-
-| Runs, against one good reference run | Good runs flagged | Failures flagged |
-| :--- | :---: | :---: |
-| Spinning table, `--object cube --target basket`: 24 other successes, 3 real failures | **0 of 24** | **3 of 3** |
-| Spinning table, every one of the 25 successes as the reference in turn (motion and object check together, no calibration) | **0 of 600** | **75 of 75** |
-| Tray, `--object "red cube" --target tray`: 10 good runs, and 10 runs with the tray moved and a blue distractor cube (all good) | **0 of 10**, 0 of 10 | – |
-| Tray without `--target` | 0 of 10, 10 of 10 | – |
-| Lego, `--object "lego brick"` | skipped: the brick is hidden inside the box at the end | – |
-
-* The three failures: the knocked-off cube ("arrives there at B 4.9 s"), and two runs where the cube never reaches the basket ("last seen at B 4.1 s" and "9.5 s"; checked on the frames).
-* Without `--target`, the end places are compared in the picture, so a moved tray counts as a different end. With `--target`, B passes when the object ends inside the target, wherever the target stands. The blue distractor cube was never taken for the red one.
-* When the object check confirms the result, a video that is simply shorter does not fail: one success stops recording right after the drop, the others go on while the arm returns to rest. That difference is listed, but the run passes.
-* Be careful with the spinning-table numbers: the rules for picking the object's box were set while looking at these runs (for "cube", the basket and the turntable often score higher than the cube, a flat strip of red tape was taken for a cube, and a cube seen at an angle looks taller). So they are not an unseen test. The tray runs are unseen, apart from the target rule.
-
-## Gallery
+**5. Object check** (`--object cube --target basket`): Grounding DINO finds the named object and checks where it ends. Spinning table: 0 of 24 good runs flagged, 3 of 3 failures caught; tray: 0 of 10 good runs and 0 of 10 changed scenes flagged with `--target`.
 
 | | |
 | :---: | :---: |
 | ![real failure: the block is never carried to the basket](docs/spin_fail01.gif) | ![tray: the reach takes 3 s longer](docs/tray_run11.gif) |
-| **Real failure** (spinning table): B never carries the block to the basket → SKIPPED | **Tray**: B spends 3 s longer on the first reach → MORE TIME |
+| **Timing:** B never carries the block to the basket → SKIPPED | **Timing:** B spends 3 s longer on the first reach → MORE TIME |
 | ![lego: the gripper hovers before grasping](docs/lego_ep22.gif) | ![object check: the cube is knocked off the turntable](docs/spin_fail00_object.gif) |
-| **Lego** (`--min 0.5`): the gripper hovers about 0.8 s longer before grasping | **Object check**: the cube is knocked off and lands outside the basket at B 4.9 s → OBJECT |
+| **Timing** (`--min 0.5`): the gripper hovers 0.8 s longer before grasping | **Object check:** the cube is knocked off and lands outside the basket at B 4.9 s |
+
+</details>
+
+## Options
+
+| Option | What it does |
+| :--- | :--- |
+| `--world-diff` | compare what each run changed in the world (needs `pip install -e ".[world]"`) |
+| `--also GOOD …` | more good runs: normal variation between good runs is not reported |
+| `--cam NAME` | camera of a LeRobot dataset (`side`, `top`, …) |
+| `--fp global\|residual` | timing fingerprint; `residual` when the robot is small in the picture |
+| `--min SECONDS` | hide timing items shorter than this (default 1 s) |
+| `--object NAME --target NAME` | name the object and where it should end (Grounding DINO) |
+| `calibrate … --out floor.json`, then `--floor floor.json` | learn how long every step normally takes from good runs; then a PASS / FAIL verdict and exit code for automatic tests |
+| `--out report.html`, `--json diff.json` | HTML report, machine-readable items |
+
+By default rollout-diff only **lists differences**. A PASS / FAIL verdict and exit code come with `--floor`, `--object` or `--check`.
 
 ## Limits
 
-* No success labels in most public data: short runs were *assumed* to be good. The experimental end-state check is weak; the object check is the dependable success check, when the object can be seen at the start of A and at the end.
-* The object check learns the object's size and shape at the start of A, so the object must be visible there, and the camera fixed. It costs about 0.5 s per checked frame on a laptop GPU (about 20 s per run).
-* Thresholds were measured on two datasets; calibrate on your own good runs (`rollout-diff calibrate`).
-* The split between "slower" and "extra" is sensitive near the threshold; the total extra time at a step is not.
-* One fixed camera per comparison. A camera that moved between sessions breaks the comparison (one busybox session was filmed from another angle).
-* The LeRobot reader uses the first episode-index file of a dataset (enough for small datasets).
-* Needs a CUDA GPU.
+* **One fixed camera.** Wrist and other moving cameras are detected and refused ("moving camera").
+* **Different layouts in every run** (household data) produce many real but harmless differences; use several good runs.
+* **Nothing left behind, nothing to see:** a button pressed at the wrong moment is only visible through timing.
+* **The robot cut-out can miss parts** of a dark arm on a dark table or a white arm on a white wall; the leftovers can show up as small extra changes.
+* About 10–35 s per comparison on a laptop GPU (RTX 3070 laptop): most of it is the robot cut-out, and following dropped objects adds up to 20 s.
+
+## Roadmap
+
+- [x] Timing diff, calibration, object check, HTML report (0.1)
+- [x] World diff: robot cut-out, start / end pictures, one-to-one pairing, dropped-object tracking (0.2)
+- [ ] One command for a LeRobot dataset on the Hugging Face Hub (`user/dataset --good 0-9 --check 12`)
+- [ ] Faster robot cut-out (one pass for all frames)
+- [ ] Online demo: drop in two videos
 
 ## Repository
 
 ```text
-rollout_diff/      the package: core.py (reading, fingerprints, DTW, labels, calibration), objects.py (object check), report.py, cli.py
-tests/             the object check's logic on made-up boxes (no model needed): python -m pytest tests
-experiments/       the scripts behind the results above (spike_align.py --selftest checks the logic)
-examples/          make_demo_gif.py (the animation above)
-docs/PLAN.md       development log: every experiment, number and decision
+rollout_diff/          the package
+  core.py              reading runs, fingerprints, dynamic time warping, labels, calibration
+  world/               the world diff: models, plates (robot cut-out, start / end pictures),
+                       changes, match (one-to-one pairing), compare, track (SAM 2.1, report items)
+  world_diff.py        the world diff's public functions in one import
+  objects.py           object check (--object)
+  report.py, cli.py    HTML report, command line
+tests/                 python -m pytest tests  (no GPU or model download needed)
+examples/              make_demo_gif.py: the animations in this README (--world-diff for the world diff)
+experiments/           the scripts behind the timing results
+docs/PLAN.md           development log of the timing diff
 ```
 
-To reproduce the experiments, download the datasets into `data/` with `huggingface_hub`:
+## Data and licences
 
-```python
-from huggingface_hub import snapshot_download
-snapshot_download("lerobot/svla_so101_pickplace", repo_type="dataset", local_dir="data/svla_so101_pickplace")
-# busybox sessions: data/bb/b0 .. b5, see docs/PLAN.md for the six dataset names (top camera is enough)
-```
+The animations and results use public datasets on the Hugging Face Hub:
+[ewinchell07 spinning table](https://huggingface.co/ewinchell07),
+[BotFails](https://huggingface.co/datasets/kantine/BotFails),
+[lerobot/svla_so101_pickplace](https://huggingface.co/datasets/lerobot/svla_so101_pickplace),
+[villekuosmanen busybox evaluations](https://huggingface.co/villekuosmanen),
+[anuma/so101_tray_red](https://huggingface.co/datasets/anuma/so101_tray_red),
+ViFailback, MolmoAct and so101 datasets for the unseen tests. Check each dataset's licence before reusing its videos.
 
-Data: the datasets used are Apache-2.0. DINOv2 and Grounding DINO: Apache-2.0. Licence of this code: not chosen yet (private repository).
+Models: DINOv2, Grounding DINO tiny and SAM 2.1 small, all Apache-2.0.
+
+**Licence:** this code is released under the [Apache License 2.0](LICENSE). Contributions are welcome; by sending one, you agree that it is licensed under the same terms.

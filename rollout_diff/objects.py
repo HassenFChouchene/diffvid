@@ -21,6 +21,7 @@ MIN_SCORE = 0.25
 SIZE_RANGE = 4.0      # area within 4x of the object's
 STRETCH = 1.5         # a box may be at most 1.5x more stretched than the object at A's start (counted from 1.2)
 SETTLED = 1.0         # object sizes: within this of its final place, the object has arrived there
+COLOR_DIFF = 25.0     # CIE Lab chroma distance (Delta ab) above which B's object is a different color from A's
 
 
 @functools.lru_cache(maxsize=1)
@@ -54,7 +55,31 @@ def detect(frames, idx, query, min_score=DETECT_MIN):
 
 
 def _stretch(w, h):
+    w = np.maximum(w, 1e-3)
+    h = np.maximum(h, 1e-3)
     return np.maximum(w / h, h / w)
+
+
+def _crop_ab(frames, track, fps):
+    """Median CIE Lab (a*, b*) chroma of the inner 60% of the object's final box (ignores brightness/shadows).
+    Returns None on blank/synthetic all-zero frames or if no valid box exists in the last second."""
+    import cv2
+    if frames.max() == 0:
+        return None
+    tail_idx = [k for k in range(max(0, len(frames) - fps), len(frames)) if np.isfinite(track.box[k, 0])]
+    if not tail_idx:
+        return None
+    k = tail_idx[-1]
+    x0, y0, x1, y1 = track.box[k, :4]
+    h_img, w_img = frames.shape[1:3]
+    mx, my = 0.2 * (x1 - x0), 0.2 * (y1 - y0)
+    ix0, ix1 = max(0, int(round(x0 + mx))), min(w_img, int(round(x1 - mx)))
+    iy0, iy1 = max(0, int(round(y0 + my))), min(h_img, int(round(y1 - my)))
+    if ix1 <= ix0 or iy1 <= iy0:
+        return None
+    crop = frames[k, iy0:iy1, ix0:ix1]
+    lab = cv2.cvtColor(crop, cv2.COLOR_RGB2LAB).astype(np.float32)
+    return np.median(lab[..., 1:].reshape(-1, 2), axis=0)
 
 
 class Track:
@@ -82,7 +107,7 @@ class Track:
         area, stretch = self.shape
         self.box[:] = np.nan
         for k, c in enumerate(self.cands):
-            w, h = c[:, 2] - c[:, 0], c[:, 3] - c[:, 1]
+            w, h = np.maximum(c[:, 2] - c[:, 0], 1e-3), np.maximum(c[:, 3] - c[:, 1], 1e-3)
             ok = (c[:, 4] >= MIN_SCORE) & (np.abs(np.log(w * h / area)) < np.log(SIZE_RANGE)) & \
                  (_stretch(w, h) <= max(stretch, 1.2) * STRETCH)
             if ok.any():
@@ -151,12 +176,15 @@ def object_items(fa, fb, query, fps=10, tol=3.0, log=print, ta=None, target=None
     size = ta.shape[0] ** 0.5
     last = lambda c: c[-fps:][np.isfinite(c[-fps:, 0])]
     end_a = last(ta.centres())
-    if not len(end_a):
-        log(f"object check: '{query}' not visible at the end of A, skipped")
-        return [], ta, tb, size
-    end_a = np.median(end_a, 0)
     cb = tb.centres()
     end_b = last(cb)
+    if not len(end_a):
+        if len(end_b):
+            msg = f"{query} is not visible at the end of A (bad reference), but is present at the end of B"
+        else:
+            msg = f"{query} is not visible at the end of A or B (cannot confirm outcome)"
+        return [dict(kind="OBJECT", b_frame=len(fb) - 1, text=msg)], ta, tb, size
+    end_a = np.median(end_a, 0)
     if not len(end_b):                                  # gone: find the last frame where B still shows it
         seen = np.flatnonzero(np.isfinite(cb[:, 0]))
         if not len(seen):
@@ -170,17 +198,20 @@ def object_items(fa, fb, query, fps=10, tol=3.0, log=print, ta=None, target=None
     d = np.linalg.norm(end_b - end_a) / size
     box_a = target_box(fa, target) if target else None
     box_b = target_box(fb, target) if _inside(end_a, box_a) else None
-    ok = [dict(kind="OBJECT OK", b_frame=len(fb) - 1, text=f"{query} ends " + (
-        f"inside the {target}, like in A" if box_b is not None else f"{d:.1f} object sizes from where it ends in A"))]
+    ab_a, ab_b = _crop_ab(fa, ta, fps), _crop_ab(fb, tb, fps)
+    color_diff = float(np.linalg.norm(ab_a - ab_b)) if (ab_a is not None and ab_b is not None) else 0.0
+    place_ok = (_inside(end_b, box_b) if box_b is not None else d <= tol)
+    if place_ok:
+        where_txt = f"inside the {target}, like in A" if box_b is not None else f"{d:.1f} object sizes from where it ends in A"
+        if color_diff > COLOR_DIFF:
+            return [dict(kind="OBJECT", b_frame=len(fb) - 1, color_diff=color_diff,
+                         text=f"{query} ends {where_txt}, but its color differs from A (Lab Δab={color_diff:.0f})")], ta, tb, size
+        return [dict(kind="OBJECT OK", b_frame=len(fb) - 1, text=f"{query} ends {where_txt}")], ta, tb, size
     if box_b is not None:                               # A puts it into the target: B must too
-        if _inside(end_b, box_b):
-            return ok, ta, tb, size
         what = f"{query} ends outside the {target} (in A it ends inside)"
     else:
         if target:
             log(f"object check: '{target}' not found, or '{query}' not inside it in A; comparing places instead")
-        if d <= tol:
-            return ok, ta, tb, size
         what = f"{query} ends {d:.1f} object sizes away from where it ends in A"
     for _ in range(2):                                  # when did it get to its final place? (refine once)
         cb = tb.centres()
