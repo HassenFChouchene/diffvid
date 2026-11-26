@@ -4,8 +4,9 @@
 
 **A git diff for robot runs.**
 
-Two videos of the same robot job in, the differences out, in plain words:<br>
-what moved, what is missing, what appeared, when the object was dropped, and where the new run is slower.
+Two videos of the same robot job in, the differences out:<br>
+which change in the world is missing, which one is extra, which object left its spot or went out of view, and when,
+plus where the new run is slower. It names <i>where</i> and <i>when</i>, not <i>what</i>: it does not know a cube or a spill.
 
 ![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab)
@@ -16,8 +17,10 @@ what moved, what is missing, what appeared, when the object was dropped, and whe
 
 <img src="docs/world_spin_cube_falls.gif" width="640" alt="A good run and a failed run side by side: the cube falls off, SAM 2.1 follows it to the table, the basket stays empty">
 
-<sub>A good run (A) and a failed run (B) of the same job. In B the cube is knocked off the turntable:
-rollout-diff follows it as it falls (slow motion), marks where it lands, and marks the basket that stays empty.</sub>
+<sub><b>What happened:</b> in run B the cube is knocked off the turntable and lands on the table.<br>
+<b>What rollout-diff reports:</b> an object leaves its spot at 4.8 s (followed with SAM 2.1, shown in slow motion),
+a new change appears on the table at 5.2 s (<code>EXTRA CHANGE</code>), and the change A made in the basket never happens
+(<code>MISSING OUTCOME</code>).</sub>
 
 </div>
 
@@ -33,23 +36,24 @@ $ rollout-diff good.mp4 failed.mp4 --world-diff --out report.html
 
 | | |
 | :---: | :---: |
-| ![The cube is lost on the way](docs/world_spin_dropped.gif) | ![Coffee spilled next to the glass](docs/world_coffee_spill.gif) |
-| **Dropped on the way.** The cube flies out of the picture; B loses it at 5.7 s → `OBJECT LOST` + `MISSING OUTCOME` | **A spill.** Coffee lands next to the glass → `EXTRA CHANGE`; the glass itself is "same result" |
-| ![Two good runs: no difference](docs/world_spin_good_pair.gif) | ![Timing: the block is never carried to the basket](docs/spin_fail01.gif) |
-| **Two good runs.** The arm moves differently and the cube lands a bit elsewhere: **no difference reported** | **Timing.** B never carries the block to the basket → `SKIPPED`, at the right second |
+| ![An object leaves the picture in B](docs/world_spin_dropped.gif) | ![A new change next to the glass in B](docs/world_coffee_spill.gif) |
+| **What happened:** the cube flies out of the picture. **Reported:** `OBJECT LOST`, the followed object is no longer seen after 5.7 s, and `MISSING OUTCOME` in the basket | **What happened:** coffee is spilled next to the glass. **Reported:** `EXTRA CHANGE`, a new change next to the glass at 10.3 s; the glass itself is `SAME OUTCOME` |
+| ![Two good runs: no difference](docs/world_spin_good_pair.gif) | ![Timing: a part of A is skipped in B](docs/spin_fail01.gif) |
+| **What happened:** two good runs; the arm moves differently and the cube lands a bit elsewhere. **Reported:** no difference | **What happened:** the block is never carried to the basket. **Reported (timing):** `SKIPPED`, B skips A 6.1–7.9 s |
 
 | Item | Meaning |
 | :--- | :--- |
-| `MISSING OUTCOME` | something the good run achieved in the world never happens in B (the cube never reaches the basket) |
-| `EXTRA CHANGE` | something changes in B that the good run does not change (a spill, an object left on the table) |
-| `WRONG PLACE` | the same kind of change, but on another surface or far away |
-| `OBJECT LOST` | an object B picked up disappears before the end, with the moment it was last seen |
-| `MID-RUN DIFF` | for information: when an object left its spot in B, followed with SAM 2.1 to where it ends |
+| `MISSING OUTCOME` | a change the good run makes in the world (start vs end) has no partner in B |
+| `EXTRA CHANGE` | B changes a spot of the world that the good run leaves alone |
+| `WRONG PLACE` | a similar change, but on another surface or far away |
+| `OBJECT LOST` | something that left its spot in B is no longer seen before the end (it fell out of view, or is hidden), clearly earlier than in the good run |
+| `MID-RUN DIFF` | for information: when something left its spot in B, followed with SAM 2.1 |
 | `SAME OUTCOME` | the same result, just a bit shifted: listed for information, never an alarm |
 | `MORE TIME` / `LESS TIME` / `SKIPPED` / `ENDS EARLY` | timing: where B is slower, faster, skips a part or stops early |
 
 ## Why it is different
 
+* **It reports where and when, not what.** There is no object recognition and no language model: it never says "cube" or "spill". It says which spot of the world changed, whether the good run made the same change, and when. Naming what it was is left to you (the report shows the frames).
 * **It compares what each run changed in the world, with the robot cut out.** Comparing frames directly raises an alarm every time the arm is 3 cm to the left. rollout-diff removes the robot, takes what each run changed between start and end, and pairs A's changes with B's one to one. "The same cube, 5 % of the picture further left" is the same result, not a difference.
 * **Nothing to train, no language model.** Open models only (DINOv2, Grounding DINO tiny, SAM 2.1 small, all Apache-2.0) plus plain geometry: it runs on any robot without data collection.
 * **It says *when*.** Dynamic time warping lines the two runs up, so every item comes with the second it happens in A and in B, and the HTML report plays both runs in sync.
@@ -91,7 +95,7 @@ The HTML report shows both runs side by side, in sync, with a timeline and a hea
                             ─► what changed in each run (DINOv2 features + colour, shadows damped)
                             ─► A's changes paired one to one with B's (look, size, surroundings, position)
                             ─► missing · extra · wrong place · same result (shifted)
-                            ─► objects that left their spot followed with SAM 2.1 video ─► dropped at t
+                            ─► objects that left their spot followed with SAM 2.1 video ─► lost from view at t
 ```
 
 1. **Robot cut-out.** Grounding DINO finds "robot arm / gripper", SAM 2.1 cuts it out; pieces that stay still and look like the empty scene (a tray, a bin) are given back to the world. Spots the robot covers all the time are marked "not comparable".
@@ -152,7 +156,7 @@ A person's timing varies by about ±0.15 s per second of task, and some good run
 | ![real failure: the block is never carried to the basket](docs/spin_fail01.gif) | ![tray: the reach takes 3 s longer](docs/tray_run11.gif) |
 | **Timing:** B never carries the block to the basket → SKIPPED | **Timing:** B spends 3 s longer on the first reach → MORE TIME |
 | ![lego: the gripper hovers before grasping](docs/lego_ep22.gif) | ![object check: the cube is knocked off the turntable](docs/spin_fail00_object.gif) |
-| **Timing** (`--min 0.5`): the gripper hovers 0.8 s longer before grasping | **Object check:** the cube is knocked off and lands outside the basket at B 4.9 s |
+| **Timing** (`--min 0.5`): the gripper hovers 0.8 s longer before grasping | **Object check** (you name it: `--object cube --target basket`): "cube ends outside the basket; it arrives there at B 4.9 s" |
 
 </details>
 
@@ -177,12 +181,12 @@ By default rollout-diff only **lists differences**. A PASS / FAIL verdict and ex
 * **Different layouts in every run** (household data) produce many real but harmless differences; use several good runs.
 * **Nothing left behind, nothing to see:** a button pressed at the wrong moment is only visible through timing.
 * **The robot cut-out can miss parts** of a dark arm on a dark table or a white arm on a white wall; the leftovers can show up as small extra changes.
-* About 10–35 s per comparison on a laptop GPU (RTX 3070 laptop): most of it is the robot cut-out, and following dropped objects adds up to 20 s.
+* About 10–35 s per comparison on a laptop GPU (RTX 3070 laptop): most of it is the robot cut-out, and following objects that left their spot adds up to 20 s.
 
 ## Roadmap
 
 - [x] Timing diff, calibration, object check, HTML report (0.1)
-- [x] World diff: robot cut-out, start / end pictures, one-to-one pairing, dropped-object tracking (0.2)
+- [x] World diff: robot cut-out, start / end pictures, one-to-one pairing, following objects that leave their spot (0.2)
 - [ ] One command for a LeRobot dataset on the Hugging Face Hub (`user/dataset --good 0-9 --check 12`)
 - [ ] Faster robot cut-out (one pass for all frames)
 - [ ] Online demo: drop in two videos

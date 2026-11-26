@@ -27,12 +27,12 @@ ap.add_argument("--min", type=float, default=1.0, help="hide items shorter than 
 ap.add_argument("--object", help="also run the object check for this object and draw its box")
 ap.add_argument("--target", help="where the object should end (see rollout-diff --target)")
 ap.add_argument("--world-diff", action="store_true",
-                help="draw what changed in the world instead of timing: moved / missing / extra / dropped")
+                help="draw what changed in the world instead of timing: missing / extra / wrong place / lost from view")
 ap.add_argument("--also", nargs="*", default=[], help="with --world-diff: more good runs to compare B with")
 ap.add_argument("--out", default="docs/demo.gif")
 args = ap.parse_args()
 
-LABEL_B = {"OBJECT LOST": "dropped", "MISSING OUTCOME": "missing", "EXTRA CHANGE": "extra",
+LABEL_B = {"OBJECT LOST": "lost from view", "MISSING OUTCOME": "missing", "EXTRA CHANGE": "extra",
            "WRONG PLACE": "wrong place", "SAME OUTCOME": "same, moved"}
 LABEL_A = {"MISSING OUTCOME": "result in A", "WRONG PLACE": "A's spot", "SAME OUTCOME": "same, moved"}   # A gets a box
                                                                                    # only where A has something
@@ -43,9 +43,9 @@ def plain(it):
     d, k = it["detail"], it["kind"]
     num = lambda pat: (re.search(pat, d) or [None, None])[1]
     if k == "OBJECT LOST":
-        return f"object lost on the way at B {num(r'lost from view at ([0-9.]+) s')} s"
+        return f"the followed object is no longer seen after B {num(r'lost from view at ([0-9.]+) s')} s"
     if k == "MISSING OUTCOME":
-        return "what A achieved never happens in B"
+        return "the change A made here never happens in B"
     if k == "EXTRA CHANGE":
         t = num(r"starts around B ([0-9.]+) s")
         return "something new appears in B" + (f" at {t} s" if t else "")
