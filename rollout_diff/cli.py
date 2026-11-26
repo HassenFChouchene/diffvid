@@ -1,21 +1,26 @@
 """rollout-diff: compare two videos of the same robot job.
 
-    rollout-diff good.mp4 new.mp4 --out report.html
+    rollout-diff good.mp4 new.mp4 --world-diff --out report.html          (what changed in the world, plus timing)
+    rollout-diff good.mp4 new.mp4 --world-diff --also good2.mp4 good3.mp4  (several good runs: normal variation)
+    rollout-diff good.mp4 new.mp4 --out report.html                       (timing only)
     rollout-diff data/bb/b1#7 data/bb/b2#5 --cam top --fp residual --out report.html --json diff.json
 
     rollout-diff calibrate REF GOOD1 GOOD2 GOOD3 ... --out floor.json [--cam top --fp residual]
     rollout-diff REF NEW --floor floor.json --out report.html [--end-check]
+
+--model / --change-model / --mask-model load trained models from a separate package (not part of this repository).
 
 A run is a video file or a LeRobot v3 dataset folder with '#episode'. Exit code 0 = PASS, 1 = FAIL.
 """
 import argparse
 import json
 import sys
+from pathlib import Path
 
 import numpy as np
 
 from .core import calibrate, check_floor, compare, load_run
-from .report import summary, write_html
+from .report import diff_badge, summary, write_html
 
 
 def _common(ap):
@@ -25,6 +30,17 @@ def _common(ap):
     ap.add_argument("--fps", type=int, default=10)
 
 
+def _spot():
+    """diffnet/ sits next to this package, not inside it: make it importable (editable install or copied folder)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    try:
+        from diffnet import spot
+    except ImportError:
+        raise SystemExit("--model, --change-model and --mask-model need the trained-model package (diffnet/), "
+                         "which is not part of this repository. Leave them out to use the built-in diff.") from None
+    return spot
+
+
 def main_calibrate(argv):
     ap = argparse.ArgumentParser(prog="rollout-diff calibrate",
                                  description="Learn what 'normal' looks like from good runs of the same job.")
@@ -32,12 +48,42 @@ def main_calibrate(argv):
     ap.add_argument("good", nargs="+", help="at least 3 more good runs")
     _common(ap)
     ap.add_argument("--out", required=True, help="write the calibration (JSON) here")
+    ap.add_argument("--model", help="also learn the alarm level of a trained DiffNet (last.pt) for this job")
+    ap.add_argument("--adapt", type=int, nargs="?", const=300, default=0, metavar="STEPS",
+                    help="with --model: first tune the model to this job on the good runs (default 300 steps, a few "
+                         "minutes; needs 5+ good runs) and save it next to --out as <name>.model.pt")
     args = ap.parse_args(argv)
+    if args.model and args.fps != 10:
+        ap.error("--model needs --fps 10 (the model was trained at 10 fps)")
 
     print(f"calibrating on {len(args.good)} good runs against {args.ref}")
-    fa = load_run(args.ref, args.fps, args.cam)
-    good = [load_run(g, args.fps, args.cam) for g in args.good]
-    floor = calibrate(fa, good, fps=args.fps, fp=args.fp)
+    if args.fp == "global":                              # timing + a normal profile (what normally varies, where)
+        from . import profile
+        from .core import fingerprints
+        A = fingerprints(load_run(args.ref, args.fps, args.cam))
+        goods = (fingerprints(load_run(g, args.fps, args.cam)) for g in args.good)
+        prof, light = profile.build(A, goods, fps=args.fps)
+        floor = calibrate(A, light, fps=args.fps, fp=args.fp)
+        npz = str(Path(args.out).with_suffix(".npz"))
+        profile.save(prof, npz)
+        floor["profile"] = Path(npz).name
+        print(f"normal profile: {len(args.good)} runs -> {npz}")
+    else:
+        fa = load_run(args.ref, args.fps, args.cam)
+        good = [load_run(g, args.fps, args.cam) for g in args.good]
+        floor = calibrate(fa, good, fps=args.fps, fp=args.fp)
+    if args.model:
+        sp = _spot()
+        model, s = sp.load_model(args.model)
+        print(f"model alarm level from {len(args.good)} good runs ({args.model}):")
+        ref, good = load_run(args.ref, args.fps, args.cam), [load_run(g, args.fps, args.cam) for g in args.good]
+        tuned = str(Path(args.out).with_suffix(".model.pt")) if args.adapt else None
+        floor["model"] = dict(sp.calibrate(model, s, ref, good, tune=args.adapt, save_to=tuned, source=args.model),
+                              ckpt=tuned or str(args.model))
+        if tuned:
+            print(f"model tuned to this job: {tuned}")
+        print(f"model: good runs score up to {max(floor['model']['good']):.2f} "
+              f"-> unusual above {floor['model']['thr']:.2f}; end state differs above {floor['model']['end_thr']:.2f}")
     floor.update(ref=args.ref, cam=args.cam, good_runs=args.good)
     with open(args.out, "w", encoding="utf-8") as fh:
         json.dump(floor, fh)
@@ -65,6 +111,31 @@ def main(argv=None):
                          "only meaningful when the robot returns to its start pose)")
     ap.add_argument("--alike", type=float, help="cost below which matched frames look alike (default per --fp)")
     ap.add_argument("--idle", type=float, help="still-frame threshold (default per --fp)")
+    ap.add_argument("--no-spatial", action="store_true", help="disable patch-level spatial visual diff")
+    ap.add_argument("--spatial-thr", type=float, help="override spatial end-diff threshold (default 0.44)")
+    ap.add_argument("--mid-thr", type=float, help="override mid-run spatial diff threshold (default 0.52)")
+    ap.add_argument("--check", action="store_true",
+                    help="enable PASS/FAIL gating and exit code 1 on failure (automatic with --floor or --object)")
+    ap.add_argument("--object", help="also check where this object ends, e.g. 'cube' (name it simply; "
+                                     "leave out the colour if it varies between runs)")
+    ap.add_argument("--target", help="where the object should end, e.g. 'basket': then B passes when the object ends "
+                                     "inside it, like in A, even if the target stands elsewhere in the picture")
+    ap.add_argument("--object-tol", type=float, default=3.0,
+                    help="the object may end this many object sizes away from where it ends in A (default 3)")
+    ap.add_argument("--model", help="trained DiffNet (last.pt): its heatmap and differences instead of the hand-made "
+                                    "spatial diff (default: the model of a --floor made with --model)")
+    ap.add_argument("--also", nargs="*", default=[],
+                    help="with --model or --world-diff: more good runs to compare B with (a --floor adds its good runs; "
+                         "--world-diff counts an A change only if half of the good runs make it)")
+    ap.add_argument("--model-thr", type=float, default=0.5,
+                    help="with --model and no --floor made with --model: the model's chance that counts as different")
+    ap.add_argument("--align-view", action="store_true",
+                    help="with --model: moving/wrist camera mode (homography-align reference frames + mask out-of-FOV edges)")
+    ap.add_argument("--world-diff", action="store_true",
+                    help="blind 1-vs-1 robot-free world-change diff (SAM 2.1 + DINOv2-reg, Apache-2.0): masks the moving arm "
+                         "and matches persistent start->end world changes 1-to-1 instead of flagging arm shifts")
+    ap.add_argument("--change-model", help="with --world-diff: a trained start-vs-end change map (separate package)")
+    ap.add_argument("--mask-model", help="with --world-diff: a trained robot cut-out model (separate package)")
     ap.add_argument("--min", type=float, default=1.0, help="hide items shorter than this many seconds")
     ap.add_argument("--out", help="write an HTML report here")
     ap.add_argument("--json", help="write the items as JSON here")
@@ -75,32 +146,89 @@ def main(argv=None):
         floor = json.load(open(args.floor, encoding="utf-8"))
         args.cam, args.fp, args.fps = floor["cam"], floor["fp"], floor["fps"]
         args.alike = args.alike or floor["alike"]
+        if args.spatial_thr is None and "spatial" in floor:
+            args.spatial_thr = floor["spatial"]["end_thr"]
         if args.a != floor["ref"]:
             print(f"note: the calibration was made with reference {floor['ref']}, not {args.a}")
 
     fa = load_run(args.a, args.fps, args.cam)
     fb = load_run(args.b, args.fps, args.cam)
-    res = compare(fa, fb, fps=args.fps, fp=args.fp, alike=args.alike, idle=args.idle)
+    kw = dict(spatial=not args.no_spatial)
+    if args.spatial_thr is not None:
+        kw["spatial_thr"] = args.spatial_thr
+    if args.mid_thr is not None:
+        kw["mid_thr"] = args.mid_thr
+    cal = (floor or {}).get("model")
+    args.model = args.model or (cal or {}).get("ckpt")
+    model_note = []
+    if args.world_diff and not args.no_spatial:
+        from . import world_diff
+        res = compare(fa, fb, fps=args.fps, fp=args.fp, alike=args.alike, idle=args.idle, spatial=False)
+        goods = [load_run(g, args.fps, args.cam) for g in args.also]
+        cm = _spot().change_model(args.change_model) if args.change_model else None
+        mm = _spot().mask_model(args.mask_model) if args.mask_model else None
+        res["spatial"] = world_diff.spot_world(fa, fb, res, goods=goods, change_model=cm, mask_model=mm)
+        res["spatial_items"] = res["spatial"]["items"]
+        model_note = ["robot-free world-change diff (SAM 2.1 + DINOv2-reg, Apache-2.0; arm shifts ignored)"
+                      + (f" against {1 + len(goods)} good runs" if goods else "")]
+    elif args.model and not args.no_spatial:                      # the trained model's heatmap and differences
+        if args.fps != 10:
+            ap.error("--model needs --fps 10 (the model was trained at 10 fps)")
+        sp = _spot()
+        model, s = sp.load_model(args.model)
+        goods = [fa] + [load_run(g, args.fps, args.cam) for g in (floor["good_runs"] if floor else []) + args.also]
+        thr = cal["thr"] if cal else args.model_thr
+        res = compare(fa, fb, fps=args.fps, fp=args.fp, alike=args.alike, idle=args.idle, spatial=False)
+        res["spatial"] = sp.spot(model, s, goods, fb, res, thr, cal["refs"] if cal else sp.REFS, calibrated=bool(cal),
+                                 end_thr=(cal or {}).get("end_thr"), align_view=args.align_view)
+        res["spatial_items"] = res["spatial"]["items"]
+        model_note = [f"heatmap from the model {Path(args.model).name} against {min(len(goods), sp.REFS)} good runs, "
+                      f"alarm level {thr:.2f}" + (" (learnt from good runs)" if cal else "")
+                      + (" · view-aligned" if args.align_view else "")]
+    elif floor and floor.get("profile") and not args.no_spatial:   # only what no normal run shows, ranked
+        from . import profile
+        from .core import fingerprints
+        prof = profile.load(Path(args.floor).with_name(floor["profile"]))
+        A, B = fingerprints(fa), fingerprints(fb)
+        res = compare(A, B, fps=args.fps, fp=args.fp, alike=args.alike, idle=args.idle, spatial=False)
+        res["spatial"] = profile.check(prof, A, B, res)
+        res["spatial_items"] = res["spatial"]["items"]
+    else:
+        res = compare(fa, fb, fps=args.fps, fp=args.fp, alike=args.alike, idle=args.idle, **kw)
     floor_items = check_floor(res, floor, args.end_check) if floor else None
-    shown, verdict = summary(res, args.min, floor_items)
+    obj_items, notes = None, model_note
+    if args.object:
+        from .objects import draw, object_items
+        print(f"looking for '{args.object}' in both runs (about 0.5 s per checked frame on a laptop GPU) ...")
+        msgs = []
+        obj_items, ta, tb, _ = object_items(fa, fb, args.object, fps=args.fps, tol=args.object_tol,
+                                            target=args.target, log=msgs.append)
+        fa, fb = draw(fa, ta), draw(fb, tb)              # boxes in the report
+        notes += msgs
+    shown, verdict = summary(res, args.min, floor_items, obj_items)
+    gated = bool(args.check or floor is not None or args.object)
+    badge, _ = diff_badge(shown, gated=gated, verdict=verdict)
 
     print(f"rollout-diff  A {args.a} ({len(fa) / args.fps:.1f} s)  B {args.b} ({len(fb) / args.fps:.1f} s)")
     for it in shown:
-        print(f"  {it['kind']:11s} {it['text']}")
+        print(f"  {it['kind']:12s} {it['text']}")
     if not shown:
-        print(f"  no differences of {args.min:g} s or more")
-    print(f"Result: {verdict}")
-    note = f"calibrated on {floor['runs']} good runs" if floor else ""
+        print(f"  no differences spotted above threshold")
+    print(f"Result: {verdict}" if gated else f"Summary: {badge}")
+    for n in notes:
+        print(f"  note: {n}")
+    note = " · ".join(([f"calibrated on {floor['runs']} good runs"] if floor else []) + notes)
     if args.out:
-        write_html(res, fa, fb, args.out, args.a, args.b, args.min, floor_items, note)
+        write_html(res, fa, fb, args.out, args.a, args.b, args.min, floor_items, note, obj_items, gated=gated)
         print(f"wrote {args.out}")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
-            json.dump(dict(a=args.a, b=args.b, verdict=verdict, fps=args.fps, fp=args.fp, alike=res["alike"],
+            json.dump(dict(a=args.a, b=args.b, summary=badge, verdict=verdict if gated else None,
+                           fps=args.fps, fp=args.fp, alike=res["alike"],
                            trim_a=res["trim_a"], trim_b=res["trim_b"], items=shown,
                            all_items=res["items"]), fh, indent=1, default=float)
         print(f"wrote {args.json}")
-    return 0 if verdict == "PASS" else 1
+    return (0 if verdict == "PASS" else 1) if gated else 0
 
 
 if __name__ == "__main__":
