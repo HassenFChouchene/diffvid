@@ -105,6 +105,51 @@ def test_each_separate_end_spot_is_its_own_end_diff():
     assert 14 <= left["step"] <= 16 and 29 <= right["step"] <= 31
 
 
+def test_touching_spots_that_changed_at_different_times_are_separate():
+    """Two plates put down side by side, 2.5 s apart -> one blob, but two END DIFFs, each with its own box and time."""
+    pa = _norm_patches(50, seed=9)
+    pb = pa.copy()
+    for r in (8, 9):
+        for c in (4, 5):
+            pb[10:, r * 16 + c] = -pa[10:, r * 16 + c]
+        for c in (6, 7):
+            pb[35:, r * 16 + c] = -pa[35:, r * 16 + c]
+    path = [(i, i) for i in range(50)]
+    ends = [it for it in spatial_diff(pa, pb, path, (0, 50), (0, 50), fps=10)["items"] if it["kind"] == "END DIFF"]
+    assert len(ends) == 2
+    left, right = sorted(ends, key=lambda it: it["box"][0])
+    assert left["box"][2] <= 6 / 16 + 1e-3 and right["box"][0] >= 6 / 16 - 1e-3
+    assert 9 <= left["step"] <= 11 and 34 <= right["step"] <= 36
+
+
+def _weaken(pa, pb, cells, t0, cos=0.6, seed=3):
+    """B's cells from step t0 on: still like A's, but only `cos` alike (patch diff about 1 - cos)."""
+    rng = np.random.default_rng(seed)
+    for r, c in cells:
+        a = pa[0, r * 16 + c]
+        v = rng.standard_normal(a.shape).astype(np.float32)
+        v -= (v @ a) * a
+        v /= np.linalg.norm(v)
+        pb[t0:, r * 16 + c] = cos * a + np.sqrt(1 - cos ** 2) * v
+
+
+def test_weaker_spot_listed_only_when_the_run_differs_at_the_end():
+    """A spot below the END DIFF bar alone keeps the run quiet; next to a clear END DIFF it is listed too."""
+    pa = _norm_patches(40, seed=10)
+    pb = pa.copy()
+    weak = [(3, 3), (3, 4), (4, 3), (4, 4)]
+    _weaken(pa, pb, weak, 20)
+    path = [(i, i) for i in range(40)]
+    assert spatial_diff(pa, pb, path, (0, 40), (0, 40), fps=10)["items"] == []
+    for r, c in ((11, 11), (11, 12), (12, 11), (12, 12)):
+        pb[15:, r * 16 + c] = -pa[15:, r * 16 + c]
+    ends = [it for it in spatial_diff(pa, pb, path, (0, 40), (0, 40), fps=10)["items"] if it["kind"] == "END DIFF"]
+    assert len(ends) == 2
+    strong, weakest = ends if ends[0]["box"][0] > 0.5 else ends[::-1]
+    assert weakest["box"][2] <= 5 / 16 + 1e-3 and 19 <= weakest["step"] <= 21
+    assert 14 <= strong["step"] <= 16
+
+
 def test_color_swap_caught_by_chroma_grid():
     """Same DINOv2 patches, but a new blue vs green region at the end emits END DIFF via CIE Lab chroma."""
     pa = _norm_patches(20, seed=3)

@@ -17,6 +17,10 @@ IDLE = {"global": 0.02, "residual": 0.03}
 SPATIAL_END_THR = 0.44      # persistent outcome diff (good 0.28-0.39, failures 0.48-0.87)
 SPATIAL_MID_THR = 0.52      # mid-run transient trajectory/region diff (>= 0.5 s)
 SPATIAL_SETUP_THR = 0.50    # initial t=0 scene setup diff (informational context)
+SPATIAL_SPOT_CELL = 0.30    # once a run has an END DIFF: cells from here can belong to a listed spot
+SPATIAL_SPOT_THR = 0.35     # ... and a spot besides the hottest needs a cell this high
+SPATIAL_SPOT_CELLS = 3      # ... and this many cells (1-2 cell spots on the 16x16 grid were mostly fragments)
+SPATIAL_SPOT_GAP_S = 2.0    # nearby cells that became different more than this apart are separate spots
 SPATIAL_CHROMA_SCALE = 60.0 # CIE Lab Delta ab divisor to match [0..1] DINOv2 cosine distance scale
 
 
@@ -315,6 +319,38 @@ def _robot_cells(cover, thr=0.1):
     return np.stack([cv2.dilate((c > thr).astype(np.uint8), k) > 0 for c in cover])
 
 
+def _end_spots(end_map, M_seen, tb, fps, end_thr):
+    """Separate end spots of a run that differs at the end, hottest first, plus each cell's onset step (when it
+    became different for good: last step its smoothed value was below half its end value). Cells >= SPATIAL_SPOT_CELL
+    join a spot through cells up to 2 apart (bridges one-cell gaps) whose onsets (in B time `tb`) are
+    <= SPATIAL_SPOT_GAP_S apart. The hottest spot is always kept; others need SPATIAL_SPOT_CELLS cells and a cell
+    >= SPATIAL_SPOT_THR. Tuned on BotFails dish runs (the 3 misplaced plates of anomaly 5 -> 3 spots)."""
+    S, (H, W) = len(M_seen), end_map.shape
+    k = min(5, S if S % 2 == 1 else max(1, S - 1))
+    cells = end_map >= SPATIAL_SPOT_CELL
+    onset = np.zeros(end_map.shape, int)
+    for y, x in zip(*np.nonzero(cells)):
+        below = np.flatnonzero(_medfilt1d(M_seen[:, y, x], k=k) < 0.5 * end_map[y, x])
+        onset[y, x] = min(int(below[-1] + 1) if len(below) else 0, S - 1)
+    gap = SPATIAL_SPOT_GAP_S * fps
+    lab, n = np.zeros(end_map.shape, int), 0
+    for y, x in zip(*np.nonzero(cells)):                       # flood fill: neighbours that changed at about the same time
+        if lab[y, x]:
+            continue
+        n += 1
+        lab[y, x], todo = n, [(y, x)]
+        while todo:
+            cy, cx = todo.pop()
+            for ny in range(max(0, cy - 2), min(H, cy + 3)):
+                for nx in range(max(0, cx - 2), min(W, cx + 3)):
+                    if cells[ny, nx] and not lab[ny, nx] and abs(int(tb[onset[ny, nx]]) - int(tb[onset[cy, cx]])) <= gap:
+                        lab[ny, nx] = n
+                        todo.append((ny, nx))
+    parts = sorted((lab == i for i in range(1, n + 1)), key=lambda p: -float(end_map[p].max()))
+    return parts[:1] + [p for p in parts[1:] if int(p.sum()) >= SPATIAL_SPOT_CELLS
+                        and float(end_map[p].max()) >= SPATIAL_SPOT_THR], onset
+
+
 def spatial_diff(pa, pb, path, trim_a, trim_b, fps, la=None, lb=None,
                  end_thr=SPATIAL_END_THR, mid_thr=SPATIAL_MID_THR, setup_thr=SPATIAL_SETUP_THR, rad=1,
                  ra=None, rb=None):
@@ -388,23 +424,17 @@ def spatial_diff(pa, pb, path, trim_a, trim_b, fps, la=None, lb=None,
     end_score = float(np.sort(end_map.ravel())[-k_top:].mean())
     end_s0 = S
     if end_score >= end_thr:
-        # Every clearly different spot gets its own END DIFF with its own start time (e.g. each misplaced plate):
-        # the hottest spot always, other separate spots when they alone pass end_thr.
-        n_parts, lab = cv2.connectedComponents((end_map >= max(0.30, 0.60 * float(end_map.max()))).astype(np.uint8),
-                                               connectivity=8)
-        parts = sorted((lab == k for k in range(1, n_parts)), key=lambda p: -float(end_map[p].max()))
-        parts = parts[:1] + [p for p in parts[1:] if float(end_map[p].max()) >= end_thr]
-        start_thr = min(0.35, 0.78 * end_thr)
+        # Whether the run differs at the end is decided above and stays strict. Once it does, every spot that differs
+        # is listed (from a lower bar), each with its own box and start time. Touching spots are split by WHEN each
+        # cell became different for good: plates put down one after another touch, but change seconds apart.
+        parts, onset = _end_spots(end_map, M_seen, jb, fps, end_thr)
         for n_part, part in enumerate(parts):
             ys, xs = np.nonzero(part)
             box = [round(float(xs.min()) / G, 4), round(float(ys.min()) / G, 4),
                    round(float(xs.max() + 1) / G, 4), round(float(ys.max() + 1) / G, 4)]
-            vals = M_seen[:, part]
-            reg_curve = np.sort(vals, axis=1)[:, -min(4, vals.shape[1]):].mean(1)
-            reg_smooth = _medfilt1d(reg_curve, k=min(5, S if S % 2 == 1 else max(1, S - 1)))
-            below = np.flatnonzero(reg_smooth < start_thr)
-            s0 = min(int(below[-1] + 1) if len(below) else 0, S - 1)
-            end_s0 = min(end_s0, s0)
+            s0 = int(np.median(onset[part]))
+            if float(end_map[part].max()) >= end_thr:          # weaker spots don't shorten the MID-RUN search
+                end_s0 = min(end_s0, s0)
             items.append(dict(
                 kind="END DIFF",
                 a=[int(ia[s0] - sa), int(ia[-1] - sa)],
