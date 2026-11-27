@@ -173,13 +173,16 @@ def write_html(res, fa, fb, out, name_a, name_b, min_s=1.0, floor_items=None, fl
         ) if sp else None,
     )
     sp_note = f" &middot; end diff score {sp['end_score']:.2f}" if sp else ""
+    act_a, act_b = (ea - sa) / res["fps"], (eb - sb) / res["fps"]
+    act_d = act_b - act_a
+    act_note = f" (active {act_a:.1f} s &rarr; {act_b:.1f} s, {act_d:+.1f} s)" if (sa > 0 or sb > 0 or ea < res["len_a"] or eb < res["len_b"]) else ""
     warn_msg = res.get("start_scene_warning")
     warn_html = f'<div class="warn-banner"><b>Warning:</b> {html.escape(str(warn_msg))}</div>' if warn_msg else ""
     page = TEMPLATE.replace("__DATA__", json.dumps(data)).replace("__TITLE__", "rollout-diff report") \
         .replace("__A__", html.escape(str(name_a))).replace("__B__", html.escape(str(name_b))) \
         .replace("__VERDICT__", badge_txt).replace("__VCLASS__", badge_cls) \
         .replace("__WARN__", warn_html) \
-        .replace("__LENS__", f"A {res['len_a'] / res['fps']:.1f} s, B {res['len_b'] / res['fps']:.1f} s"
+        .replace("__LENS__", f"A {res['len_a'] / res['fps']:.1f} s, B {res['len_b'] / res['fps']:.1f} s{act_note}"
                              f" &middot; fingerprint {res['fp']}{sp_note} &middot; timing items &lt; {min_s:g} s hidden"
                              + (f" &middot; {html.escape(floor_note)}" if floor_note else ""))
     with open(out, "w", encoding="utf-8") as fh:
