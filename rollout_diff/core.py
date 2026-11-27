@@ -119,15 +119,22 @@ def residual_fp(*patch_runs):
 def trim_idle(g, thr=0.02, lag=1):
     """Index range [s, e) without the still frames at the start and the end.
 
-    A frame is 'still' when its fingerprint changes less than thr from the frame `lag` frames
-    before. Use lag = fps / 10, so the change is always measured over 0.1 s.
-    ponytail: fixed thr measured on svla_so101 at 10 fps (still 0.006-0.017, moving 0.025-0.15);
-    calibrate it per camera from good runs.
+    A frame is 'moving' when its fingerprint changes more than `thr` over `lag` frames (0.1 s), OR more
+    than `1.5 * thr` over `5 * lag` frames (0.5 s) so slow/hesitating motion near the start or end is not
+    chopped off as idle.
     """
     moving = np.flatnonzero(1 - (g[lag:] * g[:-lag]).sum(1) > thr)
-    if len(moving) == 0:
+    s = int(moving[0]) if len(moving) else len(g)
+    e = int(moving[-1]) + lag + 1 if len(moving) else 0
+    slow_lag = 5 * lag
+    if len(g) > slow_lag:
+        slow = np.flatnonzero(1 - (g[slow_lag:] * g[:-slow_lag]).sum(1) > 1.5 * thr)
+        if len(slow):
+            s = min(s, int(slow[0]))
+            e = max(e, int(slow[-1]) + slow_lag + 1)
+    if s >= e:
         return 0, len(g)
-    return int(moving[0]), int(moving[-1]) + lag + 1
+    return s, min(e, len(g))
 
 
 # ---------------------------------------------------------------- alignment + labels

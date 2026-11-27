@@ -220,3 +220,18 @@ def test_robot_masked_midrun_drops_tiny_specks_and_merges_flickers():
             if it["kind"] == "MID-RUN DIFF"]
     assert len(mids) == 1
     assert mids[0]["step"] == 20 and mids[0]["end_step"] == 47
+
+
+def test_trim_idle_preserves_slow_motion_tail():
+    """Slow continuous motion (each 0.1 s step < 0.02, but 0.5 s step > 0.03) is NOT chopped off as idle."""
+    from rollout_diff.core import trim_idle
+    # 10 still frames -> 10 fast frames -> 20 slow drifting frames -> 10 still frames
+    angles = np.concatenate([
+        np.zeros(10),
+        np.linspace(0.0, 2.5, 10),
+        np.linspace(2.5, 5.1, 20),  # step ~0.13 rad -> 1 - cos(0.13) = 0.0084 < 0.02, but 5-step = 0.65 rad -> 0.20 > 0.03!
+        np.full(10, 5.1),
+    ])
+    g = np.stack([np.cos(angles), np.sin(angles)], axis=1).astype(np.float32)
+    s, e = trim_idle(g, thr=0.02, lag=1)
+    assert s <= 10 and e >= 39
