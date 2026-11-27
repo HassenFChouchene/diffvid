@@ -10,12 +10,17 @@ plus where the new run is slower. It names <i>where</i> and <i>when</i>, not <i>
 
 ![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab)
+[![Tests](https://github.com/HassenFChouchene/diffvid/actions/workflows/ci.yml/badge.svg)](https://github.com/HassenFChouchene/diffvid/actions/workflows/ci.yml)
 ![no LLM, no VLM](https://img.shields.io/badge/no-LLM%20%2F%20VLM-2ea44f)
 ![no training needed](https://img.shields.io/badge/training-not%20needed-2ea44f)
 ![models Apache-2.0](https://img.shields.io/badge/models-Apache--2.0-blue)
 ![input mp4 or LeRobot](https://img.shields.io/badge/input-mp4%20%7C%20LeRobot-orange)
 
-<p><a href="https://hassenfchouchene.github.io/diffvid/demo/"><b>▶ Try live interactive reports (no install)</b></a></p>
+<p>
+  <a href="https://hassenfchouchene.github.io/diffvid/demo/"><b>▶ Try live interactive reports (no install)</b></a>
+  &nbsp;&middot;&nbsp;
+  <a href="https://colab.research.google.com/github/HassenFChouchene/diffvid/blob/main/examples/rollout_diff_colab.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab" valign="middle"></a>
+</p>
 
 <img src="docs/world_spin_cube_falls.gif" width="640" alt="A good run and a failed run side by side: the cube falls off, SAM 2.1 follows it to the table, the basket stays empty">
 
@@ -70,8 +75,8 @@ $ rollout-diff good.mp4 failed.mp4 --world-diff --out report.html
 Needs Python 3.10+ and a CUDA GPU. Models are downloaded on the first run (DINOv2 via `torch.hub`, Grounding DINO and SAM 2.1 via Hugging Face).
 
 ```bash
-git clone https://github.com/HassenFChouchene/diffvid && cd diffvid
-pip install -e ".[world]"
+pip install "rollout-diff[world]"
+# or from source: git clone https://github.com/HassenFChouchene/diffvid && cd diffvid && pip install -e ".[world]"
 
 # what changed in the world, plus timing
 rollout-diff good.mp4 new.mp4 --world-diff --out report.html
@@ -79,12 +84,17 @@ rollout-diff good.mp4 new.mp4 --world-diff --out report.html
 # better: several good runs, so normal variation between good runs is not reported
 rollout-diff good.mp4 new.mp4 --world-diff --also good2.mp4 good3.mp4 --out report.html
 
-# a LeRobot dataset: folder#episode and the camera name
+# directly from a Hugging Face Hub LeRobot dataset (v2.x or v3.0 — downloads only the 2 episodes!)
+rollout-diff "lerobot/svla_so101_pickplace#0" "lerobot/svla_so101_pickplace#12" --world-diff --out report.html
+
+# or a local LeRobot folder: folder#episode and the camera name
 rollout-diff "data/my_dataset#0" "data/my_dataset#12" --cam top --world-diff --out report.html
 
-# timing only (faster, no robot cut-out)
+# timing + spatial diff only (faster, no robot cut-out)
 rollout-diff good.mp4 new.mp4 --out report.html --json diff.json
 ```
+
+If the two runs start from different layouts (frame 0 differs), rollout-diff automatically prints a **`Start scenes differ`** warning and adds a banner to the HTML report so layout differences are never mistaken for execution bugs.
 
 The HTML report shows both runs side by side, in sync, with a timeline and a heatmap of every difference:
 
@@ -220,16 +230,16 @@ By default rollout-diff only **lists differences**. A PASS / FAIL verdict and ex
 - [x] Timing diff, calibration, object check, HTML report (0.1)
 - [x] World diff: robot cut-out, start / end pictures, one-to-one pairing, following objects that leave their spot (0.2)
 - [x] Multi-spot onset-split `END DIFF`, 32 × 32 `OBJECT DIFF` channel, LeRobot joint-state `ARM DIFF`, false-item cuts & blind same-scene benchmark (0.2.1)
+- [x] One-command Hugging Face Hub LeRobot support (v2.x & v3.0), automatic start-scene warning, PyPI / CI / Colab notebook & Gradio Space app (0.3.0)
 - [ ] Trained A-vs-B comparison head on same-scene pairs (only if it beats the hand-set bars blind)
-- [ ] One command for a LeRobot dataset on the Hugging Face Hub (`user/dataset --good 0-9 --check 12`)
 - [ ] Faster robot cut-out (one pass for all frames)
-- [ ] Online demo: drop in two videos
 
 ## Repository
 
 ```text
 rollout_diff/          the package
-  core.py              reading runs, fingerprints, dynamic time warping, onset-split spatial diff, calibration
+  core.py              reading runs, fingerprints, dynamic time warping, onset-split spatial diff, start-scene check, calibration
+  hub.py               local and Hugging Face Hub LeRobot episode loader (v2.x and v3.0, selective download)
   object_diff.py       32 × 32 robot-free start/end object-level diff (OBJECT DIFF) and channel merge
   arm_diff.py          arm path diff (ARM DIFF: LeRobot joint states, or opt-in visual arm-mask fallback)
   world/               the world diff: models, plates (robot cut-out, start / end pictures),
@@ -237,7 +247,9 @@ rollout_diff/          the package
   world_diff.py        the world diff's public functions in one import
   objects.py           object check (--object)
   report.py, cli.py    HTML report, command line
-tests/                 python -m pytest tests  (38 fast CPU tests; no GPU or model download needed)
+space/                 Gradio web app ready for Hugging Face Spaces (pre-computed examples + 30 s upload cap)
+examples/              rollout_diff_colab.ipynb (Open in Colab) and make_demo_gif.py
+tests/                 python -m pytest tests  (43 fast CPU tests; no GPU or model download needed)
 examples/              make_demo_gif.py: the animations in this README (--world-diff for the world diff)
 experiments/           the scripts behind the timing results
 docs/PLAN.md           development log of the timing diff

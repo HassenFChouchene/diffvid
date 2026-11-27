@@ -45,19 +45,14 @@ def _read(cap, first, n, step, size, width):
 
 
 def episode_frames(ep, fps=10, size=224, root=None, cam="side", width=384):
-    """RGB frames of one episode of a LeRobot v3 dataset folder, resampled to `fps`.
-    size: squash to size x size (what the model sees); size=None keeps the aspect at `width` (for the report).
-    ponytail: reads only meta/episodes/chunk-000/file-000.parquet; big datasets have more files."""
-    import pandas as pd
-    root = Path(root)
-    info = json.load(open(root / "meta/info.json"))
-    key = f"observation.images.{cam}"
-    row = pd.read_parquet(root / "meta/episodes/chunk-000/file-000.parquet").set_index("episode_index").loc[ep]
-    video = root / info["video_path"].format(video_key=key, chunk_index=int(row[f"videos/{key}/chunk_index"]),
-                                             file_index=int(row[f"videos/{key}/file_index"]))
-    src_fps = info["fps"]
-    first = round(row[f"videos/{key}/from_timestamp"] * src_fps)
-    return _read(cv2.VideoCapture(str(video)), first, int(row["length"]), max(1, round(src_fps / fps)), size, width)
+    """RGB frames of one episode of a local or Hugging Face Hub LeRobot dataset (v2.x or v3.0),
+    resampled to `fps`. size: squash to size x size; size=None keeps aspect at `width`."""
+    from .hub import resolve_lerobot_episode
+    meta = resolve_lerobot_episode(root, int(ep), cam=cam)
+    cap = cv2.VideoCapture(str(meta["video_path"]))
+    src_fps = meta["src_fps"] or cap.get(cv2.CAP_PROP_FPS) or fps
+    length = meta["length"] if meta["length"] is not None else int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    return _read(cap, meta["first_frame"], length, max(1, round(src_fps / fps)), size, width)
 
 
 def video_frames(path, fps=10, size=224, width=384):
@@ -622,6 +617,20 @@ def _build_peaks(items, M_new, fps, S):
     return peaks
 
 
+def start_scene_score(first_a, first_b, rad=1):
+    """How much the initial frames of A and B differ (top-8 cells mean of 3x3-tolerant cosine distance).
+
+    Values >= SPATIAL_SETUP_THR (0.50) indicate that the two runs do not share the same starting scene/layout.
+    """
+    if first_a is None or first_b is None or first_a.ndim != 2 or first_a.shape[0] != 256 or first_b.shape != first_a.shape:
+        return 0.0
+    G = 16
+    xa = first_a.reshape(1, G, G, -1).astype(np.float32)
+    xb = first_b.reshape(1, G, G, -1).astype(np.float32)
+    dm = np.maximum(_tol_min_cos(xa, xb, rad=rad), _tol_min_cos(xb, xa, rad=rad))[0]
+    return float(np.sort(dm.ravel())[-8:].mean())
+
+
 def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
             spatial_thr=SPATIAL_END_THR, mid_thr=SPATIAL_MID_THR, robot=None,
             channels=False, arm_diff=False, spec_a=None, spec_b=None):
@@ -633,7 +642,12 @@ def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
     diff when `arm_diff=True`)."""
     ga, pa = _fp(fa)
     gb, pb = _fp(fb)
-    ends = dict(first_a=pa[0], last_a=pa[-1], last_b=pb[-1])      # patch tokens for the end-state check
+    ends = dict(first_a=pa[0], first_b=pb[0], last_a=pa[-1], last_b=pb[-1])  # patch tokens for start/end checks
+    start_diff = start_scene_score(pa[0], pb[0])
+    start_warn = (
+        f"Start scenes differ (score {start_diff:.2f} >= {SPATIAL_SETUP_THR:.2f}) — "
+        "runs appear to have different starting layouts; rollout-diff works best on same-scene pairs."
+    ) if start_diff >= SPATIAL_SETUP_THR else None
     if fp == "residual":
         ga, gb = residual_fp(pa, pb)
     alike = ALIKE[fp] if alike is None else alike
@@ -670,7 +684,8 @@ def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
     return dict(path=path, hunks=hunks, items=group_hunks(hunks, path), trim_a=(sa, ea), trim_b=(sb, eb),
                 len_a=len(ga), len_b=len(gb), fps=fps, fp=fp, alike=alike,
                 cost=[float(D[p]) for p in path], spatial=sp,
-                spatial_items=sp["items"] if sp else [], **ends)
+                spatial_items=sp["items"] if sp else [],
+                start_scene_score=round(start_diff, 3), start_scene_warning=start_warn, **ends)
 
 
 # ---------------------------------------------------------------- calibration from good runs

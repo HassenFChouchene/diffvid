@@ -4,22 +4,33 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rollout-diff"
-version = "0.2.1"
+version = "0.3.0"
 description = "A git diff for robot runs: compare two videos of the same robot job and say what changed in the world (moved, missing, extra, dropped) and in time (slower, skipped, ends early)."
 readme = "README.md"
 license = {text = "Apache-2.0"}
+authors = [{name = "Hassen F. Chouchene"}]
 requires-python = ">=3.10"
+keywords = ["robotics", "lerobot", "video-diff", "dinov2", "sam2", "computer-vision", "robot-learning"]
 classifiers = [
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Scientific/Engineering :: Image Recognition",
 ]
-dependencies = ["numpy", "opencv-python", "torch", "pandas", "pyarrow"]
+dependencies = ["numpy", "opencv-python", "torch", "pandas", "pyarrow", "huggingface-hub>=0.23"]
 
 [project.optional-dependencies]
 objects = ["transformers>=4.40"]                  # --object: Grounding DINO tiny (Apache-2.0)
 world = ["transformers>=4.51", "scipy"]           # --world-diff: SAM 2.1 + Grounding DINO + Hungarian (Apache-2.0)
+
+[project.urls]
+Homepage = "https://github.com/HassenFChouchene/diffvid"
+Repository = "https://github.com/HassenFChouchene/diffvid"
+Issues = "https://github.com/HassenFChouchene/diffvid/issues"
+"Live Demo" = "https://hassenfchouchene.github.io/diffvid/demo/"
 
 [project.scripts]
 rollout-diff = "rollout_diff.cli:main"

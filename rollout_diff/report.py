@@ -173,9 +173,12 @@ def write_html(res, fa, fb, out, name_a, name_b, min_s=1.0, floor_items=None, fl
         ) if sp else None,
     )
     sp_note = f" &middot; end diff score {sp['end_score']:.2f}" if sp else ""
+    warn_msg = res.get("start_scene_warning")
+    warn_html = f'<div class="warn-banner"><b>Warning:</b> {html.escape(str(warn_msg))}</div>' if warn_msg else ""
     page = TEMPLATE.replace("__DATA__", json.dumps(data)).replace("__TITLE__", "rollout-diff report") \
         .replace("__A__", html.escape(str(name_a))).replace("__B__", html.escape(str(name_b))) \
         .replace("__VERDICT__", badge_txt).replace("__VCLASS__", badge_cls) \
+        .replace("__WARN__", warn_html) \
         .replace("__LENS__", f"A {res['len_a'] / res['fps']:.1f} s, B {res['len_b'] / res['fps']:.1f} s"
                              f" &middot; fingerprint {res['fp']}{sp_note} &middot; timing items &lt; {min_s:g} s hidden"
                              + (f" &middot; {html.escape(floor_note)}" if floor_note else ""))
@@ -199,6 +202,7 @@ h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(-
 .muted { color:var(--muted); font-size:12.5px; }
 .verdict { display:inline-block; padding:2px 10px; border-radius:6px; font-weight:700; font-size:13px; color:#fff; }
 .verdict.pass { background:#15803d; } .verdict.fail { background:#dc2626; } .verdict.diff { background:#ea580c; }
+.warn-banner { margin-top:10px; padding:8px 11px; border-radius:8px; border:1px solid #f59e0b; background:rgba(245,158,11,.12); font-size:13px; }
 .items { list-style:none; margin:10px 0 0; padding:0; display:grid; gap:5px; }
 .items button { all:unset; cursor:pointer; display:flex; gap:8px; align-items:center; padding:6px 8px; border-radius:6px; width:100%; box-sizing:border-box; border:1px solid transparent; }
 .items button:hover, .items button.active { background:var(--bg); border-color:var(--line); }
@@ -235,6 +239,7 @@ input[type=range] { flex:1; min-width:160px; }
 <section class="card">
   <h1>rollout-diff <span class="verdict __VCLASS__">__VERDICT__</span></h1>
   <div class="muted">A: __A__ &middot; B: __B__<br>__LENS__</div>
+  __WARN__
   <ul class="items" id="items"></ul>
 </section>
 <section class="card" id="peaks-card" style="display:none">

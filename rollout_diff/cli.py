@@ -231,6 +231,8 @@ def main(argv=None):
     badge, _ = diff_badge(shown, gated=gated, verdict=verdict)
 
     print(f"rollout-diff  A {args.a} ({len(fa) / args.fps:.1f} s)  B {args.b} ({len(fb) / args.fps:.1f} s)")
+    if res.get("start_scene_warning"):
+        print(f"  WARNING: {res['start_scene_warning']}")
     for it in shown:
         print(f"  {it['kind']:12s} {it['text']}")
     if not shown:
@@ -246,8 +248,10 @@ def main(argv=None):
         with open(args.json, "w", encoding="utf-8") as fh:
             json.dump(dict(a=args.a, b=args.b, summary=badge, verdict=verdict if gated else None,
                            fps=args.fps, fp=args.fp, alike=res["alike"],
-                           trim_a=res["trim_a"], trim_b=res["trim_b"], items=shown,
-                           all_items=res["items"]), fh, indent=1, default=float)
+                           trim_a=res["trim_a"], trim_b=res["trim_b"],
+                           start_scene_score=res.get("start_scene_score"),
+                           start_scene_warning=res.get("start_scene_warning"),
+                           items=shown, all_items=res["items"]), fh, indent=1, default=float)
         print(f"wrote {args.json}")
     return (0 if verdict == "PASS" else 1) if gated else 0
 
