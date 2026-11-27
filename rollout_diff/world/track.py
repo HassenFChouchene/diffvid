@@ -166,11 +166,12 @@ def spot_world(fa, fb, res, use_robot_mask=True, goods=(), change_model=None, ma
 
         if kind == "SETUP DIFF":
             onset_step = 0
-        elif not f.get("info") and kind in ("EXTRA CHANGE", "WRONG PLACE") and mask_b is not None:
+        elif not f.get("info") and kind in ("EXTRA CHANGE", "WRONG PLACE", "END DIFF") and mask_b is not None:
             t_b = _region_onset(fb, wb["plates"]["start_plate"], wb["plates"]["end_plate"], mask_b)
             onset_step = step_for_b(t_b)
             detail = f"{detail} (starts around B {t_b / fps:.1f} s)"
-            h_u8 = np.clip(np.where(mask_b, wb["score_map"], 0.0) * 255.0, 0, 255).astype(np.uint8)
+            h_src = np.maximum(wb["score_map"], wres["heat_end"]) if kind == "END DIFF" else wb["score_map"]
+            h_u8 = np.clip(np.where(mask_b, h_src, 0.0) * 255.0, 0, 255).astype(np.uint8)
             for s_idx in range(onset_step, S):
                 heat[s_idx] = np.maximum(heat[s_idx], h_u8)
                 curve[s_idx] = max(curve[s_idx], float(min(1.0, f["score"])))

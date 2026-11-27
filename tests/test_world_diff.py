@@ -314,3 +314,42 @@ def test_robot_dropout_guard_keeps_retracted_end_frame_but_drops_true_dropout(mo
     masks_mid = np.stack([arm_mask, np.zeros((h, w), dtype=bool), arm_mask, arm_mask])
     out_mid = wd._guard_robot_dropouts(masks_mid, masks_mid, frames_retract, idx)
     assert out_mid[1].all()
+
+
+def test_fixed_cell_end_check_gate_and_detection():
+    """Gated end-plate check fires ONLY on tight fixed-outcome cells (>=2 refs) and stays quiet on varied layouts."""
+    G = wd.G
+    rng = np.random.default_rng(42)
+    table = rng.standard_normal(16).astype(np.float32); table /= np.linalg.norm(table)
+    bg = np.broadcast_to(table, (G, G, 16)).copy()
+    plate_up = rng.standard_normal(16).astype(np.float32); plate_up /= np.linalg.norm(plate_up)
+    plate_flat = -plate_up                                                          # opposite appearance in rack
+
+    def _mk(f0, f1):
+        return dict(events=[], F0=f0.copy(), F1=f1.copy(),
+                    score_map=np.zeros((G, G), np.float32), valid_cell=np.ones((G, G), bool))
+
+    # Case 1: Fixed-outcome cell (3 refs end identically with upright plate at [12:16, 12:16])
+    f1_ok = bg.copy()
+    f1_ok[12:16, 12:16] = plate_up
+    r0, r1, r2 = _mk(bg, f1_ok), _mk(bg, f1_ok), _mk(bg, f1_ok)
+    # Candidate with harmless 1-cell shift -> NOT flagged (tolerated by rad=1)
+    f1_shift = bg.copy()
+    f1_shift[12:16, 13:17] = plate_up
+    assert not wd.match_with_refs([r0, r1, r2], _mk(bg, f1_shift))["flagged"]
+    # Candidate with stacked/flat plate in the rack -> FLAGGED with END DIFF on that exact patch!
+    f1_bad = bg.copy()
+    f1_bad[12:16, 12:16] = plate_flat
+    res_bad = wd.match_with_refs([r0, r1, r2], _mk(bg, f1_bad))
+    assert res_bad["flagged"] and res_bad["findings"][0]["kind"] == "END DIFF"
+    bx = res_bad["findings"][0]["box"]
+    assert bx[0] <= 13 / G and bx[2] >= 15 / G and bx[1] <= 13 / G and bx[3] >= 15 / G
+    # 1-ref alone does NOT activate the multi-ref fixed-cell gate
+    assert not wd.match_with_refs([r0], _mk(bg, f1_bad))["flagged"]
+
+    # Case 2: Varied-outcome cell (good refs place objects in different spots -> ref_em_max > 0.32 -> gate CLOSED!)
+    f1_v1, f1_v2 = bg.copy(), bg.copy()
+    f1_v1[4:8, 4:8] = plate_up
+    f1_v2[22:26, 22:26] = plate_up
+    res_var = wd.match_with_refs([_mk(bg, f1_v1), _mk(bg, f1_v2), _mk(bg, f1_ok)], _mk(bg, f1_bad))
+    assert not res_var["flagged"]

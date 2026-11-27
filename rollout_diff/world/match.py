@@ -283,11 +283,129 @@ def match_world_changes(wa, wb, known_b=()):
     )
 
 
+FIXED_CELL_REF_EM_MAX = 0.32  # fixed-cell gate: good refs' pairwise emergent end-plate diff max must stay <= this
+FIXED_CELL_EM_THR = 0.25      # candidate emergent end-plate 3x3 peak (with +-1-cell shift tolerance)
+FIXED_CELL_EXC_THR = 0.16     # excess over the good refs' own per-cell end-plate variation at that spot
+
+
+def _tol_diff_map(Fa, Fb, rad=1):
+    """Per-cell min cosine distance 1 - max_{dy,dx in [-rad,rad]} dot(Fb[y,x], Fa[y+dy,x+dx])."""
+    h, w = Fa.shape[:2]
+    best = np.full((h, w), -1.0, np.float32)
+    for dy in range(-rad, rad + 1):
+        for dx in range(-rad, rad + 1):
+            y0a, y1a = max(0, dy), min(h, h + dy)
+            x0a, x1a = max(0, dx), min(w, w + dx)
+            y0b, y1b = max(0, -dy), min(h, h - dy)
+            x0b, x1b = max(0, -dx), min(w, w - dx)
+            s = (Fb[y0b:y1b, x0b:x1b] * Fa[y0a:y1a, x0a:x1a]).sum(-1)
+            best[y0b:y1b, x0b:x1b] = np.maximum(best[y0b:y1b, x0b:x1b], s)
+    return np.clip(1.0 - best, 0.0, 2.0)
+
+
+def _box3_smooth(diff_map, valid):
+    """3x3 box-smoothed diff map over valid cells (requires >=5/9 valid neighbors to reject border specks)."""
+    vf = valid.astype(np.float32)
+    num = cv2.boxFilter(np.where(valid, diff_map, 0.0).astype(np.float32), -1, (3, 3), normalize=False)
+    den = cv2.boxFilter(vf, -1, (3, 3), normalize=False)
+    ok = (den >= 5.0) & valid
+    if not ok.any():
+        return np.zeros_like(diff_map, np.float32), 0.0
+    sm = np.where(ok, num / np.maximum(den, 1.0), 0.0).astype(np.float32)
+    return sm, float(sm[ok].max())
+
+
+def _emergent_end_map(wa, wb, rad=1):
+    """Per-cell emergent end-plate difference: how much more end plates differ (with +-1-cell shift tolerance)
+    than start plates did — discounts harmless initial scene clutter while catching wrong end poses/stacking."""
+    d1t = _tol_diff_map(wa["F1"], wb["F1"], rad=rad)
+    d0 = 1.0 - (wa["F0"] * wb["F0"]).sum(-1)
+    return np.maximum(0.0, d1t - d0)
+
+
+def _fixed_cell_end_check(w_refs, wb):
+    """Gated direct robot-free end-plate check for fixed-outcome cells (requires >=2 good refs).
+
+    Measures pairwise emergent end-plate variation across the good refs themselves (`ref_em_max`, plus a
+    per-cell baseline map `ref_cell_max`). If `ref_em_max <= FIXED_CELL_REF_EM_MAX`, the task has a tight,
+    repeatable end state and B's robot-free end plate is compared directly against all refs to catch subtle
+    in-place pose/stacking failures (e.g. flat-stacked plates). Otherwise stays completely off (0 extra FPs).
+    """
+    if len(w_refs) < 2:
+        return None
+    for w in list(w_refs) + [wb]:
+        if w.get("F0") is None or w.get("F1") is None or w.get("valid_cell") is None:
+            return None
+
+    h, w_g = wb["F1"].shape[:2]
+    ref_cell_max = np.zeros((h, w_g), np.float32)
+    ref_peaks = []
+    for i in range(len(w_refs)):
+        for j in range(len(w_refs)):
+            if i == j:
+                continue
+            v = w_refs[i]["valid_cell"] & w_refs[j]["valid_cell"]
+            if int(v.sum()) < 32:
+                return None
+            sm, mx = _box3_smooth(_emergent_end_map(w_refs[i], w_refs[j]), v)
+            ref_peaks.append(mx)
+            ref_cell_max = np.maximum(ref_cell_max, sm)
+
+    if not ref_peaks or max(ref_peaks) > FIXED_CELL_REF_EM_MAX:
+        return None
+
+    shared_v = wb["valid_cell"].copy()
+    for wr in w_refs:
+        shared_v &= wr["valid_cell"]
+    if int(shared_v.sum()) < 32:
+        return None
+
+    em_min = np.minimum.reduce([_emergent_end_map(wr, wb) for wr in w_refs])
+    sm, _ = _box3_smooth(em_min, shared_v)
+    exc = np.maximum(0.0, sm - ref_cell_max) * shared_v.astype(np.float32)
+
+    seed = (sm >= FIXED_CELL_EM_THR) & (exc >= FIXED_CELL_EXC_THR) & shared_v
+    if not seed.any():
+        return None
+
+    grow = (sm >= 0.80 * FIXED_CELL_EM_THR) & (exc >= 0.70 * FIXED_CELL_EXC_THR) & shared_v
+    n_cc, cc_lab = cv2.connectedComponents(grow.astype(np.uint8), connectivity=8)
+    findings = []
+    heat = np.zeros((h, w_g), np.float32)
+    for ci in range(1, n_cc):
+        cm = (cc_lab == ci)
+        if not (cm & seed).any():
+            continue
+        ys, xs = np.nonzero(cm)
+        pk_em = float(sm[cm].max())
+        pk_exc = float(exc[cm].max())
+        sev = round(min(2.0, max(pk_em / FIXED_CELL_EM_THR, pk_exc / FIXED_CELL_EXC_THR)), 2)
+        box = [round(float(xs.min()) / w_g, 4), round(float(ys.min()) / h, 4),
+               round(float(xs.max() + 1) / w_g, 4), round(float(ys.max() + 1) / h, 4)]
+        findings.append(dict(
+            kind="END DIFF",
+            score=sev,
+            box=box,
+            box_a=box,
+            mask_b=cm,
+            info=False,
+            detail=f"end plate differs from good runs in a fixed-outcome cell "
+                   f"(emergent diff {pk_em:.2f}, +{pk_exc:.2f} over ref spread)",
+        ))
+        heat = np.maximum(heat, np.where(cm, np.clip(sm * 2.0, 0.0, 1.0), 0.0))
+
+    if not findings:
+        return None
+    findings.sort(key=lambda x: -x["score"])
+    return findings[:2], heat
+
+
 def match_with_refs(w_refs, wb, min_share=0.5, match_model=None):
     """B against one or more good runs. w_refs[0] is A. With more good runs:
       - an A change counts only if at least `min_share` of all good runs make it (drops one-off noise in A);
       - a B change is EXTRA only if no good run makes it.
-    When `match_model` (an optional Stage 3 matcher callable) is provided, replaces the hand-made matching rules after the SETUP DIFF check."""
+    When `match_model` (an optional Stage 3 matcher callable) is provided, replaces the hand-made matching rules after the SETUP DIFF check.
+    On tight fixed-outcome cells (>=2 good refs), adds a gated direct end-plate check to catch in-place pose/stacking diffs."""
     wa, others = w_refs[0], list(w_refs[1:])
     if match_model is not None:
         Fa0, Fb0 = wa.get("F0"), wb.get("F0")
@@ -314,16 +432,27 @@ def match_with_refs(w_refs, wb, min_share=0.5, match_model=None):
                     )
         res = match_model(w_refs, wb)
         res.setdefault("events_a", wa["events"])
-        return res
-    if not others:
+    elif not others:
         return dict(match_world_changes(wa, wb), events_a=wa["events"])
-    seen = np.ones(len(wa["events"]))
-    for wo in others:
-        for i, _, _, _ in match_world_changes(wa, wo)["matched"]:
-            seen[i] += 1
-    keep = [e for e, s in zip(wa["events"], seen) if s >= min_share * len(w_refs)]
-    known = {j for wo in others for _, j, _, _ in match_world_changes(wo, wb)["matched"]}
-    res = match_world_changes(dict(wa, events=keep), wb, known_b=known)
-    res["dropped_a"] = len(wa["events"]) - len(keep)
-    res["events_a"] = keep                       # res["matched"] indexes these, not wa["events"]
+    else:
+        seen = np.ones(len(wa["events"]))
+        for wo in others:
+            for i, _, _, _ in match_world_changes(wa, wo)["matched"]:
+                seen[i] += 1
+        keep = [e for e, s in zip(wa["events"], seen) if s >= min_share * len(w_refs)]
+        known = {j for wo in others for _, j, _, _ in match_world_changes(wo, wb)["matched"]}
+        res = match_world_changes(dict(wa, events=keep), wb, known_b=known)
+        res["dropped_a"] = len(wa["events"]) - len(keep)
+        res["events_a"] = keep                       # res["matched"] indexes these, not wa["events"]
+
+    # Gated fixed-cell end-plate check: runs only when not already flagged and scene is a shared fixed camera
+    is_setup_diff = any(f.get("kind") == "SETUP DIFF" for f in res.get("findings", []))
+    if not res.get("flagged") and not is_setup_diff and len(w_refs) >= 2:
+        fc = _fixed_cell_end_check(w_refs, wb)
+        if fc is not None:
+            fc_findings, fc_heat = fc
+            res["findings"] = fc_findings + list(res.get("findings", []))
+            res["flagged"] = True
+            res["score"] = max(float(res.get("score", 0.0)), float(fc_findings[0]["score"]))
+            res["heat_end"] = np.maximum(res["heat_end"], fc_heat)
     return res
