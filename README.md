@@ -15,6 +15,8 @@ plus where the new run is slower. It names <i>where</i> and <i>when</i>, not <i>
 ![models Apache-2.0](https://img.shields.io/badge/models-Apache--2.0-blue)
 ![input mp4 or LeRobot](https://img.shields.io/badge/input-mp4%20%7C%20LeRobot-orange)
 
+<p><a href="https://hassenfchouchene.github.io/diffvid/demo/"><b>▶ Try live interactive reports (no install)</b></a></p>
+
 <img src="docs/world_spin_cube_falls.gif" width="640" alt="A good run and a failed run side by side: the cube falls off, SAM 2.1 follows it to the table, the basket stays empty">
 
 <sub><b>What happened:</b> in run B the cube is knocked off the turntable and lands on the table.<br>

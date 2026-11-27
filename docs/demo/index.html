@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rollout-diff — Live Interactive Demo Reports</title>
+  <style>
+    :root {
+      --bg: #f4f6f9;
+      --card: #ffffff;
+      --ink: #16202a;
+      --muted: #5b6977;
+      --line: #d6dde5;
+      --accent: #e11d48;
+      --code-bg: #eef2f6;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f141b;
+        --card: #171e28;
+        --ink: #e7ecf2;
+        --muted: #94a3b8;
+        --line: #283344;
+        --accent: #fb7185;
+        --code-bg: #111822;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    main {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 36px 20px 64px;
+    }
+    header {
+      text-align: center;
+      margin-bottom: 32px;
+    }
+    .kicker {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 8px;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: clamp(28px, 4vw, 40px);
+      letter-spacing: -.02em;
+    }
+    .lead {
+      max-width: 680px;
+      margin: 0 auto 18px;
+      color: var(--muted);
+      font-size: 16px;
+    }
+    .cta-row {
+      display: flex;
+      gap: 10px;
+      justify-content: center;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .cmd {
+      display: inline-block;
+      background: var(--code-bg);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--ink);
+    }
+    .gh-btn {
+      display: inline-block;
+      padding: 8px 16px;
+      border-radius: 8px;
+      background: var(--ink);
+      color: var(--bg);
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 13.5px;
+    }
+    .gh-btn:hover { opacity: .88; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+      gap: 18px;
+    }
+    @media (max-width: 520px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      text-decoration: none;
+      color: inherit;
+      transition: transform .14s ease, border-color .14s ease, box-shadow .14s ease;
+    }
+    .card:hover {
+      transform: translateY(-2px);
+      border-color: var(--accent);
+      box-shadow: 0 10px 26px rgba(0, 0, 0, .08);
+    }
+    .thumb {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      object-fit: cover;
+      background: #000;
+      display: block;
+      border-bottom: 1px solid var(--line);
+    }
+    .body {
+      padding: 16px 18px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex: 1;
+    }
+    .top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .card h2 {
+      margin: 0;
+      font-size: 18px;
+      letter-spacing: -.01em;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 6px;
+      color: #fff;
+      white-space: nowrap;
+    }
+    .badge.diff { background: #ea580c; }
+    .badge.pass { background: #15803d; }
+    .desc {
+      margin: 0;
+      color: var(--muted);
+      font-size: 14px;
+      flex: 1;
+    }
+    .tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 4px;
+      color: #fff;
+      letter-spacing: .02em;
+    }
+    .t-miss { background: #e11d48; }
+    .t-extra { background: #dc2626; }
+    .t-lost { background: #d97706; }
+    .t-mid { background: #f97316; }
+    .t-same { background: #15803d; }
+    .open {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--accent);
+      margin-top: 2px;
+    }
+    footer {
+      margin-top: 36px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    footer a { color: inherit; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="kicker">Live Interactive Reports &middot; Zero Install</div>
+      <h1>rollout-diff</h1>
+      <p class="lead">
+        A git diff for robot runs. Click any report below to scrub both videos in sync,
+        click individual findings, toggle the difference heatmap, and inspect flicker view &mdash;
+        generated directly by the Apache-2.0 CLI with no LLM and no training.
+      </p>
+      <div class="cta-row">
+        <code class="cmd">rollout-diff good.mp4 new.mp4 --world-diff --out report.html</code>
+        <a class="gh-btn" href="https://github.com/HassenFChouchene/diffvid">GitHub Repository &rarr;</a>
+      </div>
+    </header>
+
+    <section class="grid">
+      <a class="card" href="spin_cube_falls.html">
+        <img class="thumb" src="../world_spin_cube_falls.gif" alt="Spinning table: cube knocked off turntable onto table">
+        <div class="body">
+          <div class="top">
+            <h2>Cube knocked off turntable</h2>
+            <span class="badge diff">DIFF</span>
+          </div>
+          <p class="desc">
+            Run B knocks the block onto the table instead of placing it in the basket.
+            SAM 2.1 follows the falling block mid-run, flags the extra spot on the table,
+            and flags the missing outcome in the basket.
+          </p>
+          <div class="tags">
+            <span class="tag t-miss">MISSING OUTCOME</span>
+            <span class="tag t-extra">EXTRA CHANGE</span>
+            <span class="tag t-mid">MID-RUN DIFF</span>
+          </div>
+          <div class="open">Open interactive report &rarr;</div>
+        </div>
+      </a>
+
+      <a class="card" href="spin_cube_lost.html">
+        <img class="thumb" src="../world_spin_dropped.gif" alt="Spinning table: cube flies out of camera view">
+        <div class="body">
+          <div class="top">
+            <h2>Object flies out of view</h2>
+            <span class="badge diff">DIFF</span>
+          </div>
+          <p class="desc">
+            The block leaves the turntable and disappears out of frame mid-episode.
+            Reported with the exact second it leaves view plus the missing basket outcome.
+          </p>
+          <div class="tags">
+            <span class="tag t-lost">OBJECT LOST</span>
+            <span class="tag t-miss">MISSING OUTCOME</span>
+          </div>
+          <div class="open">Open interactive report &rarr;</div>
+        </div>
+      </a>
+
+      <a class="card" href="coffee_spill.html">
+        <img class="thumb" src="../world_coffee_spill.gif" alt="Pouring coffee: brown spill next to the glass">
+        <div class="body">
+          <div class="top">
+            <h2>Coffee spilled next to glass</h2>
+            <span class="badge diff">DIFF</span>
+          </div>
+          <p class="desc">
+            BotFails pouringCoffee: coffee spills across the table next to the moved pitcher.
+            The spill is isolated as an extra world change while the pitcher itself is matched.
+          </p>
+          <div class="tags">
+            <span class="tag t-extra">EXTRA CHANGE</span>
+            <span class="tag t-same">SAME OUTCOME</span>
+          </div>
+          <div class="open">Open interactive report &rarr;</div>
+        </div>
+      </a>
+
+      <a class="card" href="spin_good_pair.html">
+        <img class="thumb" src="../world_spin_good_pair.gif" alt="Two good runs with different arm motion and slight cube shift">
+        <div class="body">
+          <div class="top">
+            <h2>Two good runs (arm ignored)</h2>
+            <span class="badge pass">PASS &middot; NO WORLD DIFF</span>
+          </div>
+          <p class="desc">
+            Different arm trajectories and the cube lands slightly shifted inside the basket.
+            Robot cut-out + one-to-one world matching cleanly pass the run and ignore harmless arm variation.
+          </p>
+          <div class="tags">
+            <span class="tag t-same">PASS</span>
+            <span class="tag t-same">0 WORLD DIFFS</span>
+          </div>
+          <div class="open">Open interactive report &rarr;</div>
+        </div>
+      </a>
+    </section>
+
+    <footer>
+      Generated with <strong>rollout-diff</strong> (Apache-2.0) using DINOv2, Grounding DINO tiny, and SAM 2.1 small &middot;
+      <a href="https://github.com/HassenFChouchene/diffvid">Source &amp; Docs</a>
+    </footer>
+  </main>
+</body>
+</html>
