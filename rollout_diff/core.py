@@ -629,7 +629,7 @@ def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
     Returns a dict with the path, labels, grouped items, trims, and (when full patches are available)
     spatial diff maps + SETUP DIFF / MID-RUN DIFF / END DIFF items. `robot`: a robot cut-out model (see
     `robot_cover`); the spatial diff then skips the cells the robot covers. When `channels=True`, also runs
-    the Step 3 OBJECT DIFF (32x32 robot-free plates) and LeRobot joint-state ARM DIFF (plus visual m5 arm
+    the OBJECT DIFF (32x32 robot-free plates) and LeRobot joint-state ARM DIFF (plus visual arm-mask
     diff when `arm_diff=True`)."""
     ga, pa = _fp(fa)
     gb, pb = _fp(fb)

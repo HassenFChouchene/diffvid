@@ -100,7 +100,7 @@ def compare_arms(fa, fb, res, ra=None, rb=None, pa=None, pb=None, la=None, lb=No
     """Compare robot arm trajectories along DTW path `res['path']`.
 
     Uses LeRobot joint states if both runs provide them; otherwise (when `joints_only=False`) uses
-    DINOv2+Lab appearance inside the m5 arm mask (`ra`, `rb`), gated on `self_world_change(A)`.
+    DINOv2+Lab appearance inside the robot arm mask (`ra`, `rb`), gated on `self_world_change(A)`.
     """
     fps = res.get("fps", 10)
     path = res.get("path") or []
@@ -145,7 +145,7 @@ def compare_arms(fa, fb, res, ra=None, rb=None, pa=None, pb=None, la=None, lb=No
             ))
         return items
 
-    # 2) Visual m5 arm-mask path (opt-in; requires ra, rb and DINOv2 patch tokens pa, pb)
+    # 2) Visual arm-mask path (opt-in; requires ra, rb and DINOv2 patch tokens pa, pb)
     if joints_only or ra is None or rb is None or pa is None or pb is None:
         return []
     G = int(round(pa.shape[1] ** 0.5))

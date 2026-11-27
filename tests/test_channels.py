@@ -1,4 +1,4 @@
-"""Fast CPU unit tests for Step 3 (OBJECT DIFF) and Step 4 (ARM DIFF) channels."""
+"""Fast CPU unit tests for OBJECT DIFF and ARM DIFF channels."""
 import numpy as np
 
 from rollout_diff.arm_diff import compare_arms

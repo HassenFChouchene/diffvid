@@ -142,7 +142,7 @@ def main(argv=None):
                     help="explicitly enable OBJECT DIFF (32x32 robot-free plates) and joint-state ARM DIFF "
                          "(automatic with --mask-model)")
     ap.add_argument("--arm-diff", action="store_true",
-                    help="also enable experimental visual m5 ARM DIFF on video-only runs (for arm-only tasks like buttons)")
+                    help="also enable experimental visual arm-mask ARM DIFF on video-only runs (for arm-only tasks like buttons)")
     ap.add_argument("--no-channels", action="store_true",
                     help="with --mask-model: disable OBJECT DIFF channel (16x16 REST DIFF + TIMING only)")
     ap.add_argument("--match-model", help="with --world-diff: a trained Stage 3 world-outcome matcher (separate package)")

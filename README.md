@@ -49,7 +49,10 @@ $ rollout-diff good.mp4 failed.mp4 --world-diff --out report.html
 | `EXTRA CHANGE` | B changes a spot of the world that the good run leaves alone |
 | `WRONG PLACE` | a similar change, but on another surface or far away |
 | `OBJECT LOST` | something that left its spot in B is no longer seen before the end (it fell out of view, or is hidden), clearly earlier than in the good run |
-| `MID-RUN DIFF` | for information: when something left its spot in B, followed with SAM 2.1 |
+| `OBJECT DIFF` | 32 × 32 robot-free start/end object diff (`--channels` or `--mask-model`): moved here, moved away, appeared, removed, or ended in a different state/pose |
+| `END DIFF` | persistent end-state difference on the spatial heatmap; every separate differing spot gets its own box and onset time |
+| `ARM DIFF` | arm path diverges from A (automatic when LeRobot `observation.state` joint angles exist; opt-in `--arm-diff` on video-only runs) |
+| `MID-RUN DIFF` | localized divergence during the run (or, with `--world-diff`, when something left its spot followed with SAM 2.1) |
 | `SAME OUTCOME` | the same result, just a bit shifted: listed for information, never an alarm |
 | `MORE TIME` / `LESS TIME` / `SKIPPED` / `ENDS EARLY` | timing: where B is slower, faster, skips a part or stops early |
 
@@ -119,7 +122,31 @@ All numbers are measured with one setting for every job (no tuning per job). "Th
 | Lego, busybox switch, buttons (unseen, good runs) | – | **0 of 23** |
 | Household and tabletop data, a different layout in every run: ViFailback, MolmoAct, SO-101 (unseen, 3 good runs) | about 85 of 100 | about half |
 
-**Read it like this:** rollout-diff works well where the setup is the same in every run, as in a robot cell, and it is a useful regression check there. When every good run starts with a different layout, two good runs really do differ, and it reports those differences; give it more good runs (`--also`) so normal variation is covered. Failures that leave nothing behind in the world (a button pressed at the wrong time) show only in the timing items.
+**Read it like this:** rollout-diff works well where the setup is the same in every run, as in a robot cell, and it is a useful regression check there. When every good run starts with a different layout, two good runs really do differ, and it reports those differences; give it more good runs (`--also`) so normal variation is covered. Failures that leave nothing behind in the world (a button pressed at the wrong time) need joint data (`observation.state`) or show up only in timing.
+
+### Same-scene spatial + object diff benchmark (with robot cut-out)
+
+We also scored **where and when** every individual difference is reported (exact box + time match) across 9 fixed-layout tasks (BotFails fixed cells, spinning table, busybox 20k vs 10k), reporting both **real differences found** and **false items shown**:
+
+**1. 62 same-scene pairs (20 planted + 22 real diffs = 50 ground-truth differences, plus 20 quiet good-vs-good pairs; *thresholds tuned here*):**
+
+| Mode | Real diffs found (right place & time) | False items (all 62 pairs) | Quiet items (20 pairs) | Quiet pairs flagged |
+| :--- | :---: | :---: | :---: | :---: |
+| Plain spatial diff (no arm cut-out) | 38 / 50 (76.0 %) | 175 | 61 | 16 / 20 |
+| Plain spatial diff + robot cut-out (baseline) | 35 / 50 (70.0 %) | 33 | 7 | 3 / 20 |
+| + onset-split end spots, 32 × 32 `OBJECT DIFF`, `ARM DIFF` & false-item cuts | **41 / 50 (82.0 %)** | **16 (−51.5 %)** | **5** | **3 / 20** (`0 / 17` outside dish/busybox) |
+
+**2. Strictly blind held-out check — 41 brand-new unseen pairs (0 episode overlap, fixed seed, 10 planted + 16 real diffs = 30 ground-truth differences, plus 15 quiet pairs; *zero tuning*):**
+
+| Frozen version | Real diffs found | False items (all 41 pairs) | Quiet items (15 pairs) | Quiet pairs flagged |
+| :--- | :---: | :---: | :---: | :---: |
+| Previous baseline (before false-item cuts & object channel) | 20 / 30 (66.7 %) | 33 | 7 | 5 / 15 |
+| False-item cuts only (open-end check, overlap & flicker merge, speck filter) | **20 / 30 (66.7 %)** | **28 (−15 %)** | **6** | **4 / 15** |
+| False-item cuts + 32 × 32 `OBJECT DIFF` (default) | **20 / 30 (66.7 %)** | **29 (−12 %)** | **6** | **4 / 15** (`0` extra quiet false items) |
+| + experimental video-only visual `ARM DIFF` (`--arm-diff`) | 20 / 30 (66.7 %) | 35 (+2) | 10 | 6 / 15 |
+
+* **What held blind:** the false-item cuts genuinely cut blind false alarms (−15 %) without losing hits, and the 32 × 32 `OBJECT DIFF` channel added **0 extra false alarms** across all 15 unseen quiet pairs while catching a spilled-grounds failure missed by the 16 × 16 baseline.
+* **What did not hold blind:** video-only `ARM DIFF` caught `0 / 4` blind arm differences while adding `+6` false items (`+4` on quiet runs where normal episodes park the arm differently; across all 10 BotFails `buttons` failures video-only it scored `2 / 10` caught vs `3 / 14` good runs flagged). It is therefore **off by default** (`--arm-diff` to opt in); joint-state `ARM DIFF` still runs automatically whenever LeRobot `observation.state` data is present.
 
 <details>
 <summary><b>Timing results (from version 0.1)</b></summary>
@@ -167,6 +194,8 @@ A person's timing varies by about ±0.15 s per second of task, and some good run
 | Option | What it does |
 | :--- | :--- |
 | `--world-diff` | compare what each run changed in the world (needs `pip install -e ".[world]"`) |
+| `--channels` | enable 32 × 32 robot-free `OBJECT DIFF` and LeRobot joint-state `ARM DIFF` (automatic with `--mask-model`; disable with `--no-channels`) |
+| `--arm-diff` | opt into experimental video-only visual `ARM DIFF` (for arm-only tasks without joint data) |
 | `--also GOOD …` | more good runs: normal variation between good runs is not reported |
 | `--cam NAME` | camera of a LeRobot dataset (`side`, `top`, …) |
 | `--fp global\|residual` | timing fingerprint; `residual` when the robot is small in the picture |
@@ -181,7 +210,8 @@ By default rollout-diff only **lists differences**. A PASS / FAIL verdict and ex
 
 * **One fixed camera.** Wrist and other moving cameras are detected and refused ("moving camera").
 * **Different layouts in every run** (household data) produce many real but harmless differences; use several good runs.
-* **Nothing left behind, nothing to see:** a button pressed at the wrong moment is only visible through timing.
+* **Nothing left behind, nothing to see:** without recorded joint angles (`observation.state`), small ~3 cm arm-only mistakes (e.g. pressing the wrong adjacent button) sit inside spatial tolerance and are only caught reliably with joint data or timing.
+* **Objects inside the gripper or transparent on busy backgrounds:** cutting out the robot also hides tiny objects held inside the hand (such as screws), and clear glass against patterned wood can fall below threshold.
 * **The robot cut-out can miss parts** of a dark arm on a dark table or a white arm on a white wall; the leftovers can show up as small extra changes.
 * About 10–35 s per comparison on a laptop GPU (RTX 3070 laptop): most of it is the robot cut-out, and following objects that left their spot adds up to 20 s.
 
@@ -189,6 +219,8 @@ By default rollout-diff only **lists differences**. A PASS / FAIL verdict and ex
 
 - [x] Timing diff, calibration, object check, HTML report (0.1)
 - [x] World diff: robot cut-out, start / end pictures, one-to-one pairing, following objects that leave their spot (0.2)
+- [x] Multi-spot onset-split `END DIFF`, 32 × 32 `OBJECT DIFF` channel, LeRobot joint-state `ARM DIFF`, false-item cuts & blind same-scene benchmark (0.2.1)
+- [ ] Trained A-vs-B comparison head on same-scene pairs (only if it beats the hand-set bars blind)
 - [ ] One command for a LeRobot dataset on the Hugging Face Hub (`user/dataset --good 0-9 --check 12`)
 - [ ] Faster robot cut-out (one pass for all frames)
 - [ ] Online demo: drop in two videos
@@ -197,13 +229,15 @@ By default rollout-diff only **lists differences**. A PASS / FAIL verdict and ex
 
 ```text
 rollout_diff/          the package
-  core.py              reading runs, fingerprints, dynamic time warping, labels, calibration
+  core.py              reading runs, fingerprints, dynamic time warping, onset-split spatial diff, calibration
+  object_diff.py       32 × 32 robot-free start/end object-level diff (OBJECT DIFF) and channel merge
+  arm_diff.py          arm path diff (ARM DIFF: LeRobot joint states, or opt-in visual arm-mask fallback)
   world/               the world diff: models, plates (robot cut-out, start / end pictures),
                        changes, match (one-to-one pairing), compare, track (SAM 2.1, report items)
   world_diff.py        the world diff's public functions in one import
   objects.py           object check (--object)
   report.py, cli.py    HTML report, command line
-tests/                 python -m pytest tests  (no GPU or model download needed)
+tests/                 python -m pytest tests  (38 fast CPU tests; no GPU or model download needed)
 examples/              make_demo_gif.py: the animations in this README (--world-diff for the world diff)
 experiments/           the scripts behind the timing results
 docs/PLAN.md           development log of the timing diff

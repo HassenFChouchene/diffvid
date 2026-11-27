@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rollout-diff"
-version = "0.2.0"
+version = "0.2.1"
 description = "A git diff for robot runs: compare two videos of the same robot job and say what changed in the world (moved, missing, extra, dropped) and in time (slower, skipped, ends early)."
 readme = "README.md"
 license = {text = "Apache-2.0"}
