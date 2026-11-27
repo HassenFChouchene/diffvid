@@ -624,12 +624,13 @@ def _build_peaks(items, M_new, fps, S):
 
 def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
             spatial_thr=SPATIAL_END_THR, mid_thr=SPATIAL_MID_THR, robot=None,
-            channels=False, spec_a=None, spec_b=None):
+            channels=False, arm_diff=False, spec_a=None, spec_b=None):
     """Line up run B against run A (frames, or fingerprints from `fingerprints` to skip the model).
     Returns a dict with the path, labels, grouped items, trims, and (when full patches are available)
     spatial diff maps + SETUP DIFF / MID-RUN DIFF / END DIFF items. `robot`: a robot cut-out model (see
     `robot_cover`); the spatial diff then skips the cells the robot covers. When `channels=True`, also runs
-    the Step 3 OBJECT DIFF (32x32 robot-free plates) and Step 4 ARM DIFF (joints or m5 arm mask) channels."""
+    the Step 3 OBJECT DIFF (32x32 robot-free plates) and LeRobot joint-state ARM DIFF (plus visual m5 arm
+    diff when `arm_diff=True`)."""
     ga, pa = _fp(fa)
     gb, pb = _fp(fb)
     ends = dict(first_a=pa[0], last_a=pa[-1], last_b=pb[-1])      # patch tokens for the end-state check
@@ -660,7 +661,8 @@ def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
             merged = merge_channel_items(sp["items"], obj_items=obj_items, fps=fps)
             has_end = any(it["kind"] in ("END DIFF", "OBJECT DIFF") for it in merged)
             arm_items = compare_arms(fa, fb, stub, ra=ra, rb=rb, pa=pa, pb=pb, la=la, lb=lb,
-                                     spec_a=spec_a, spec_b=spec_b, has_end_diff=has_end)
+                                     spec_a=spec_a, spec_b=spec_b, has_end_diff=has_end,
+                                     joints_only=not arm_diff)
             merged = merge_channel_items(merged, arm_items=arm_items, fps=fps)
             merged.sort(key=lambda it: (0 if it["kind"] == "SETUP DIFF" else 1, it["step"]))
             sp["items"] = merged

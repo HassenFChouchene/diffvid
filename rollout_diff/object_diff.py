@@ -1,4 +1,4 @@
-"""Step 3 Object Channel (docs/optimizeproject.md): fast 32x32 robot-free object-level diff
+"""Object channel: fast 32x32 robot-free object-level diff
 (DINOv2-reg + Lab + optional SAM 2.1 single-frame mask snapping, 100% Apache-2.0, ~0.25 s/pair).
 
 Why 32x32 robot-free plates + single-frame object analysis beats blind 100-frame SAM 2.1 video tracking:

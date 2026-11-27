@@ -1,4 +1,4 @@
-"""Step 4 Arm Channel (docs/optimizeproject.md): compare where the robot arm went and when.
+"""Arm channel: compare where the robot arm went and when.
 
 Uses LeRobot joint states (`observation.state`) when both recordings provide them; otherwise compares
 the DTW-aligned arm region (`ra`, `rb` from `robot_cover`) using DINOv2 + CIE Lab appearance (`pa`, `pb`,
@@ -96,13 +96,11 @@ def _end_out_frac(ma, mb):
 
 
 def compare_arms(fa, fb, res, ra=None, rb=None, pa=None, pb=None, la=None, lb=None,
-                 spec_a=None, spec_b=None, has_end_diff=False):
+                 spec_a=None, spec_b=None, has_end_diff=False, joints_only=False):
     """Compare robot arm trajectories along DTW path `res['path']`.
 
-    Uses LeRobot joint states if both runs provide them; otherwise uses DINOv2+Lab appearance inside the
-    m5 arm mask (`ra`, `rb`), gated on `self_world_change(A)` so arm-only tasks (e.g. buttons) get full
-    trajectory comparison while world-changing tasks only flag a catastrophically stuck end arm (when no
-    world END DIFF already explains the end failure).
+    Uses LeRobot joint states if both runs provide them; otherwise (when `joints_only=False`) uses
+    DINOv2+Lab appearance inside the m5 arm mask (`ra`, `rb`), gated on `self_world_change(A)`.
     """
     fps = res.get("fps", 10)
     path = res.get("path") or []
@@ -147,8 +145,8 @@ def compare_arms(fa, fb, res, ra=None, rb=None, pa=None, pb=None, la=None, lb=No
             ))
         return items
 
-    # 2) Visual m5 arm-mask path (requires ra, rb and DINOv2 patch tokens pa, pb)
-    if ra is None or rb is None or pa is None or pb is None:
+    # 2) Visual m5 arm-mask path (opt-in; requires ra, rb and DINOv2 patch tokens pa, pb)
+    if joints_only or ra is None or rb is None or pa is None or pb is None:
         return []
     G = int(round(pa.shape[1] ** 0.5))
     pa_g = pa.reshape(len(pa), G, G, -1).astype(np.float32)
