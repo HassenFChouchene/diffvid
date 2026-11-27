@@ -24,12 +24,15 @@ COLORS = {
     "END DIFFERS": "#be185d",
     "OBJECT": "#0f766e",
     "OBJECT OK": "#15803d",
+    "OBJECT DIFF": "#0d9488",
+    "ARM DIFF": "#6366f1",
 }
 FAILS = {"SLOW STEP", "END DIFFERS", "ENDS EARLY", "SKIPPED", "END DIFF", "OBJECT", "UNUSUAL",
-         "MISSING OUTCOME", "EXTRA CHANGE", "WRONG PLACE", "OBJECT LOST"}
+         "MISSING OUTCOME", "EXTRA CHANGE", "WRONG PLACE", "OBJECT LOST", "OBJECT DIFF", "ARM DIFF"}
 INFO_KINDS = {"SETUP DIFF", "OBJECT OK", "MOST DIFFERENT", "SAME OUTCOME"}
 SPATIAL_KINDS = ("END DIFF", "MID-RUN DIFF", "SETUP DIFF", "UNUSUAL", "MOST DIFFERENT",
-                 "MISSING OUTCOME", "EXTRA CHANGE", "WRONG PLACE", "OBJECT LOST", "SAME OUTCOME")
+                 "MISSING OUTCOME", "EXTRA CHANGE", "WRONG PLACE", "OBJECT LOST", "SAME OUTCOME",
+                 "OBJECT DIFF", "ARM DIFF")
 
 
 def summary(res, min_s=1.0, floor_items=None, obj_items=None):
@@ -65,7 +68,8 @@ def summary(res, min_s=1.0, floor_items=None, obj_items=None):
             b0, b1 = it["b"]
             text = (f"region differs from B {tb(b0)}-{tb(b1)} s to end "
                     f"(A {ta(a0)}-{ta(a1)} s; score {it['score']:.2f})")
-        elif kind in ("MISSING OUTCOME", "EXTRA CHANGE", "WRONG PLACE", "OBJECT LOST", "SAME OUTCOME"):
+        elif kind in ("MISSING OUTCOME", "EXTRA CHANGE", "WRONG PLACE", "OBJECT LOST", "SAME OUTCOME",
+                      "OBJECT DIFF", "ARM DIFF"):
             text = it.get("detail") or f"{kind.lower()} (score {it['score']:.2f})"
         else:
             a0, a1 = it["a"]
@@ -153,7 +157,7 @@ def write_html(res, fa, fb, out, name_a, name_b, min_s=1.0, floor_items=None, fl
             kind=it["kind"],
             text=it["text"],
             steps=_steps(it, res["path"], sa, sb),
-            jump=int(it["peak_step"]) if it["kind"] in ("MID-RUN DIFF", "MISSING OUTCOME", "EXTRA CHANGE", "WRONG PLACE", "OBJECT LOST", "SAME OUTCOME") else _steps(it, res["path"], sa, sb)[0],
+            jump=int(it["peak_step"]) if it["kind"] in ("MID-RUN DIFF", "MISSING OUTCOME", "EXTRA CHANGE", "WRONG PLACE", "OBJECT LOST", "SAME OUTCOME", "OBJECT DIFF", "ARM DIFF") else _steps(it, res["path"], sa, sb)[0],
             color=COLORS[it["kind"]],
             box=it.get("box"),
             info=bool(it.get("info", False)),
@@ -463,7 +467,7 @@ D.items.forEach((it, idx) => {
     b.classList.add("active");
     if ((it.kind === "SETUP DIFF" || it.kind === "END DIFF" || it.kind === "MISSING OUTCOME" ||
          it.kind === "EXTRA CHANGE" || it.kind === "WRONG PLACE" || it.kind === "OBJECT LOST" ||
-         it.kind === "SAME OUTCOME") && it.box) {
+         it.kind === "SAME OUTCOME" || it.kind === "OBJECT DIFF" || it.kind === "ARM DIFF") && it.box) {
       pinnedBox = it.box; pinnedColor = it.color;
       pinnedHideHeat = (it.kind === "SETUP DIFF" || it.kind === "SAME OUTCOME");
       show(it.kind === "SETUP DIFF" ? 0 : it.jump, { keepPin: true });

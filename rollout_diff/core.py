@@ -421,6 +421,15 @@ def spatial_diff(pa, pb, path, trim_a, trim_b, fps, la=None, lb=None,
     # 2. END DIFF: persistent outcome difference over the last 0.5 s of the aligned path
     tail = max(1, min(S, max(2, fps // 2)))
     end_map = np.median(M_new[-tail:], axis=0)
+    # If DTW open_end stopped A early (B ended early), also compare A's true final frames against B's true final frames
+    len_a_tr = trim_a[1] - trim_a[0]
+    if len(path) and path[-1][0] < len_a_tr - tail and len(pa_g) >= tail and len(pb_g) >= tail:
+        la_e = la[-tail:] if la is not None else None
+        lb_e = lb[-tail:] if lb is not None else None
+        M_te = np.clip(_combined_patch_diff(pa_g[-tail:], pb_g[-tail:], la_e, lb_e, rad=rad) - M0, 0.0, None)
+        if ra is not None and rb is not None:
+            M_te[_robot_cells(np.maximum(ra[-tail:], rb[-tail:]))] = 0.0
+        end_map = np.maximum(end_map, np.median(M_te, axis=0))
     end_score = float(np.sort(end_map.ravel())[-k_top:].mean())
     end_s0 = S
     if end_score >= end_thr:
@@ -428,6 +437,30 @@ def spatial_diff(pa, pb, path, trim_a, trim_b, fps, la=None, lb=None,
         # is listed (from a lower bar), each with its own box and start time. Touching spots are split by WHEN each
         # cell became different for good: plates put down one after another touch, but change seconds apart.
         parts, onset = _end_spots(end_map, M_seen, jb, fps, end_thr)
+        # Merge secondary spots whose bounding boxes substantially overlap an earlier hotter spot (avoids splitting
+        # one continuous spill+wipe into 4 overlapping fragments while preserving touching side-by-side objects).
+        def _b_iou(b1, b2):
+            ix0, iy0 = max(b1[0], b2[0]), max(b1[1], b2[1])
+            ix1, iy1 = min(b1[2], b2[2]), min(b1[3], b2[3])
+            inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+            if inter <= 0.0:
+                return 0.0
+            a1 = (b1[2] - b1[0]) * (b1[3] - b1[1])
+            a2 = (b2[2] - b2[0]) * (b2[3] - b2[1])
+            return inter / max(a1 + a2 - inter, 1e-6)
+        merged_parts = []
+        for part in parts:
+            ys, xs = np.nonzero(part)
+            b = [float(xs.min()) / G, float(ys.min()) / G, float(xs.max() + 1) / G, float(ys.max() + 1) / G]
+            hit_k = next((k for k, (_, kb) in enumerate(merged_parts) if _b_iou(b, kb) >= 0.18), None)
+            if hit_k is not None:
+                mp = merged_parts[hit_k][0] | part
+                mys, mxs = np.nonzero(mp)
+                mb = [float(mxs.min()) / G, float(mys.min()) / G, float(mxs.max() + 1) / G, float(mys.max() + 1) / G]
+                merged_parts[hit_k] = (mp, mb)
+            else:
+                merged_parts.append((part, b))
+        parts = [p for p, _ in merged_parts]
         for n_part, part in enumerate(parts):
             ys, xs = np.nonzero(part)
             box = [round(float(xs.min()) / G, 4), round(float(ys.min()) / G, 4),
@@ -461,13 +494,18 @@ def spatial_diff(pa, pb, path, trim_a, trim_b, fps, la=None, lb=None,
                 spans[-1][1] = idx
             else:
                 spans.append([idx, idx])
+        mid_items = []
         for s0, s1 in spans:
             if s1 - s0 + 1 < min_len:
                 continue
             peak_s = int(s0 + np.argmax(curve[s0:s1 + 1]))
             span_map = np.median(M_new[s0:s1 + 1], axis=0)
-            mbox, _ = _hot_region(span_map if span_map.max() >= 0.30 else M_new[peak_s], rel=0.60, floor=0.30)
-            items.append(dict(
+            use_map = span_map if span_map.max() >= 0.30 else M_new[peak_s]
+            mbox, mcomp = _hot_region(use_map, rel=0.60, floor=0.30)
+            # When robot-masked, drop 1-2 cell edge/cable specks (requires >= SPATIAL_SPOT_CELLS unless very strong)
+            if ra is not None and rb is not None and int(mcomp.sum()) < SPATIAL_SPOT_CELLS and float(curve[peak_s]) < 0.80:
+                continue
+            cand = dict(
                 kind="MID-RUN DIFF",
                 a=[int(ia[s0] - sa), int(ia[s1] - sa)],
                 b=[int(jb[s0] - sb), int(jb[s1] - sb)],
@@ -478,7 +516,30 @@ def spatial_diff(pa, pb, path, trim_a, trim_b, fps, la=None, lb=None,
                 thr=round(float(mid_thr), 3),
                 box=mbox,
                 frames=int(s1 - s0 + 1),
-            ))
+            )
+            # Merge repeated mid-run flickers at the same spatial spot within <= 3.0 s
+            if mid_items:
+                prev = mid_items[-1]
+                pbox = prev["box"]
+                ix0, iy0 = max(mbox[0], pbox[0]), max(mbox[1], pbox[1])
+                ix1, iy1 = min(mbox[2], pbox[2]), min(mbox[3], pbox[3])
+                inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+                a1 = (mbox[2] - mbox[0]) * (mbox[3] - mbox[1])
+                a2 = (pbox[2] - pbox[0]) * (pbox[3] - pbox[1])
+                iou = inter / max(a1 + a2 - inter, 1e-6)
+                if (s0 - prev["end_step"]) <= 3 * fps and iou >= 0.25:
+                    prev["a"][1] = max(prev["a"][1], cand["a"][1])
+                    prev["b"][1] = max(prev["b"][1], cand["b"][1])
+                    prev["end_step"] = max(prev["end_step"], cand["end_step"])
+                    prev["frames"] = int(prev["end_step"] - prev["step"] + 1)
+                    prev["box"] = [round(min(pbox[0], mbox[0]), 4), round(min(pbox[1], mbox[1]), 4),
+                                   round(max(pbox[2], mbox[2]), 4), round(max(pbox[3], mbox[3]), 4)]
+                    if cand["score"] > prev["score"]:
+                        prev["score"] = cand["score"]
+                        prev["peak_step"] = cand["peak_step"]
+                    continue
+            mid_items.append(cand)
+        items.extend(mid_items)
 
     # Order execution diffs chronologically (keep SETUP DIFF first if present)
     items.sort(key=lambda it: (0 if it["kind"] == "SETUP DIFF" else 1, it["step"]))
@@ -540,12 +601,35 @@ def _fp(run):
     return run if isinstance(run, tuple) else fingerprints(run)
 
 
+def _build_peaks(items, M_new, fps, S):
+    min_sep = max(fps * 2, S // 6, 1)
+    candidates = []
+    for it in items:
+        k = it["kind"]
+        if k in ("END DIFF", "OBJECT DIFF"):
+            candidates.append((it["step"], float(it["score"]), "Object diff" if k == "OBJECT DIFF" else "End diff starts", it.get("box")))
+            candidates.append((S - 1, float(it["score"]), "End state", it.get("box")))
+        elif k in ("MID-RUN DIFF", "ARM DIFF"):
+            candidates.append((it["peak_step"], float(it["score"]), "Arm diff" if k == "ARM DIFF" else "Mid-run diff", it.get("box")))
+    peaks = []
+    for s, sc, lbl, box in candidates:
+        if all(abs(s - p["step"]) >= min_sep for p in peaks):
+            pbox = box or _hot_region(M_new[s], rel=0.60, floor=0.25)[0]
+            peaks.append(dict(step=int(s), score=round(float(sc), 3), label=lbl, box=pbox))
+            if len(peaks) >= 3:
+                break
+    peaks.sort(key=lambda p: p["step"])
+    return peaks
+
+
 def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
-            spatial_thr=SPATIAL_END_THR, mid_thr=SPATIAL_MID_THR, robot=None):
+            spatial_thr=SPATIAL_END_THR, mid_thr=SPATIAL_MID_THR, robot=None,
+            channels=False, spec_a=None, spec_b=None):
     """Line up run B against run A (frames, or fingerprints from `fingerprints` to skip the model).
     Returns a dict with the path, labels, grouped items, trims, and (when full patches are available)
     spatial diff maps + SETUP DIFF / MID-RUN DIFF / END DIFF items. `robot`: a robot cut-out model (see
-    `robot_cover`); the spatial diff then skips the cells the robot covers."""
+    `robot_cover`); the spatial diff then skips the cells the robot covers. When `channels=True`, also runs
+    the Step 3 OBJECT DIFF (32x32 robot-free plates) and Step 4 ARM DIFF (joints or m5 arm mask) channels."""
     ga, pa = _fp(fa)
     gb, pb = _fp(fb)
     ends = dict(first_a=pa[0], last_a=pa[-1], last_b=pb[-1])      # patch tokens for the end-state check
@@ -568,6 +652,19 @@ def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
             ra, rb = robot_cover(robot, fa), robot_cover(robot, fb)
         sp = spatial_diff(pa, pb, path, (sa, ea), (sb, eb), fps, la=la, lb=lb,
                           end_thr=spatial_thr, mid_thr=mid_thr, ra=ra, rb=rb)
+        if channels and isinstance(fa, np.ndarray) and isinstance(fb, np.ndarray):
+            from .arm_diff import compare_arms
+            from .object_diff import compare_objects, merge_channel_items
+            stub = dict(path=path, trim_a=(sa, ea), trim_b=(sb, eb), fps=fps)
+            obj_items = compare_objects(fa, fb, stub, mask_model=robot, ra=ra, rb=rb)
+            merged = merge_channel_items(sp["items"], obj_items=obj_items, fps=fps)
+            has_end = any(it["kind"] in ("END DIFF", "OBJECT DIFF") for it in merged)
+            arm_items = compare_arms(fa, fb, stub, ra=ra, rb=rb, pa=pa, pb=pb, la=la, lb=lb,
+                                     spec_a=spec_a, spec_b=spec_b, has_end_diff=has_end)
+            merged = merge_channel_items(merged, arm_items=arm_items, fps=fps)
+            merged.sort(key=lambda it: (0 if it["kind"] == "SETUP DIFF" else 1, it["step"]))
+            sp["items"] = merged
+            sp["peaks"] = _build_peaks(merged, sp["heat"].astype(np.float32) / 255.0, fps, len(path))
     return dict(path=path, hunks=hunks, items=group_hunks(hunks, path), trim_a=(sa, ea), trim_b=(sb, eb),
                 len_a=len(ga), len_b=len(gb), fps=fps, fp=fp, alike=alike,
                 cost=[float(D[p]) for p in path], spatial=sp,

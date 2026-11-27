@@ -136,7 +136,13 @@ def main(argv=None):
                          "and matches persistent start->end world changes 1-to-1 instead of flagging arm shifts")
     ap.add_argument("--change-model", help="with --world-diff: a trained start-vs-end change map (separate package)")
     ap.add_argument("--mask-model", help="a trained robot cut-out model (separate package): with --world-diff it "
-                                         "builds the robot-free plates; otherwise the plain diff skips the robot")
+                                         "builds the robot-free plates; otherwise enables 4-channel diff "
+                                         "(OBJECT DIFF + ARM DIFF + robot-masked REST DIFF + TIMING)")
+    ap.add_argument("--channels", action="store_true",
+                    help="explicitly enable OBJECT DIFF (32x32 robot-free plates) and ARM DIFF channels "
+                         "(automatic with --mask-model)")
+    ap.add_argument("--no-channels", action="store_true",
+                    help="with --mask-model: disable OBJECT DIFF and ARM DIFF channels (16x16 REST DIFF + TIMING only)")
     ap.add_argument("--match-model", help="with --world-diff: a trained Stage 3 world-outcome matcher (separate package)")
     ap.add_argument("--min", type=float, default=1.0, help="hide items shorter than this many seconds")
     ap.add_argument("--out", help="write an HTML report here")
@@ -197,9 +203,15 @@ def main(argv=None):
         res["spatial"] = profile.check(prof, A, B, res)
         res["spatial_items"] = res["spatial"]["items"]
     else:
+        use_channels = bool((args.mask_model or args.channels) and not args.no_channels and not args.no_spatial)
         if args.mask_model:
             kw["robot"] = _spot().mask_model(args.mask_model)
-            model_note = ["robot cells skipped (robot cut-out model)"]
+            model_note = ["4-channel diff (OBJECT + ARM + robot-masked REST + TIMING)" if use_channels
+                          else "robot cells skipped (robot cut-out model)"]
+        elif use_channels:
+            model_note = ["4-channel diff (OBJECT + ARM + REST + TIMING)"]
+        if use_channels:
+            kw.update(channels=True, spec_a=args.a, spec_b=args.b)
         res = compare(fa, fb, fps=args.fps, fp=args.fp, alike=args.alike, idle=args.idle, **kw)
     floor_items = check_floor(res, floor, args.end_check) if floor else None
     obj_items, notes = None, model_note

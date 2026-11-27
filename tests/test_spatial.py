@@ -183,3 +183,40 @@ def test_neutral_diff_badge_vs_gated_html(tmp_path):
     write_html(res, fa, fa, str(out), "a.mp4", "b.mp4", gated=False)
     html_txt = out.read_text(encoding="utf-8")
     assert "1 DIFF" in html_txt and "spark" in html_txt and "ov-both" in html_txt
+
+
+def test_open_end_truncation_still_checks_true_final_frames():
+    """When DTW open_end stops A early (e.g. B froze before A's final step), true final frames still emit END DIFF."""
+    pa = _norm_patches(40, seed=12)
+    pb = pa[:25].copy()
+    # A changes a spot at frames 32..39 after B already ended at frame 24
+    for r in (6, 7):
+        for c in (10, 11):
+            pa[32:, r * 16 + c] = -pa[0, r * 16 + c]
+    path = [(i, i) for i in range(25)]  # DTW open_end stopped at A frame 24 (< 40 - 5)
+    sp = spatial_diff(pa, pb, path, (0, 40), (0, 25), fps=10)
+    assert [it["kind"] for it in sp["items"]] == ["END DIFF"]
+    assert sp["items"][0]["box"][0] >= 10 / 16 - 1e-3
+
+
+def test_robot_masked_midrun_drops_tiny_specks_and_merges_flickers():
+    """Under robot masking, a 1-cell moderate MID-RUN speck is ignored, while two close flickers merge into one."""
+    pa = _norm_patches(60, seed=13)
+    pb = pa.copy()
+    ra = np.zeros((60, 16, 16), np.float32)
+    rb = np.zeros((60, 16, 16), np.float32)
+    # 1) Tiny 1-cell speck at (2, 2) with moderate score (~0.60) -> dropped under robot masking
+    _weaken(pa, pb, [(2, 2)], 0, cos=0.35, seed=20)
+    pb[:10, 2 * 16 + 2] = pa[:10, 2 * 16 + 2]
+    pb[18:, 2 * 16 + 2] = pa[18:, 2 * 16 + 2]
+    path = [(i, i) for i in range(60)]
+    assert spatial_diff(pa, pb, path, (0, 60), (0, 60), fps=10, ra=ra, rb=rb)["items"] == []
+    # 2) Two real 4-cell flickers at the same spot separated by 1.2 s -> merged into one MID-RUN DIFF
+    for r in (10, 11):
+        for c in (10, 11):
+            pb[20:28, r * 16 + c] = -pa[20:28, r * 16 + c]
+            pb[40:48, r * 16 + c] = -pa[40:48, r * 16 + c]
+    mids = [it for it in spatial_diff(pa, pb, path, (0, 60), (0, 60), fps=10, ra=ra, rb=rb)["items"]
+            if it["kind"] == "MID-RUN DIFF"]
+    assert len(mids) == 1
+    assert mids[0]["step"] == 20 and mids[0]["end_step"] == 47
