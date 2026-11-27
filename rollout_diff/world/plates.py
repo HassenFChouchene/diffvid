@@ -217,7 +217,8 @@ def build_plates(frames, use_robot_mask=True, mask_model=None):
         rmasks = np.zeros((len(idx), h, w), dtype=bool)
     elif mask_model is not None:
         raw = mask_model(frames, idx, run_motion)
-        k_dil = max(7, int(round(min(h, w) * 0.044)) | 1)
+        dil_frac = float(getattr(mask_model, "dilate_frac", 0.065))
+        k_dil = max(7, int(round(min(h, w) * dil_frac)) | 1)
         kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_dil, k_dil))
         rmasks = np.stack([cv2.dilate(m.astype(np.uint8), kern, iterations=1) > 0 for m in raw])
     else:

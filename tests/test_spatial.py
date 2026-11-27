@@ -58,6 +58,53 @@ def test_emergent_end_diff_localized_in_space_and_time():
     assert y0 <= 8 / 16 + 1e-3 and y1 >= 10 / 16 - 1e-3
 
 
+def test_robot_cells_are_not_compared():
+    """An end difference under the robot (arm parked elsewhere) is skipped; one beside it is still an END DIFF."""
+    pa = _norm_patches(30, seed=6)
+    pb = pa.copy()
+    for r, c in ((8, 4), (8, 5), (9, 4), (9, 5)):            # arm cells
+        pb[18:, r * 16 + c] = -pa[18:, r * 16 + c]
+    path = [(i, i) for i in range(30)]
+    ra, rb = np.zeros((30, 16, 16), np.float32), np.zeros((30, 16, 16), np.float32)
+    rb[18:, 8:10, 4:6] = 1.0                                   # B's arm covers exactly those cells
+    assert spatial_diff(pa, pb, path, (0, 30), (0, 30), fps=10, ra=ra, rb=rb)["items"] == []
+    for r, c in ((2, 12), (2, 13), (3, 12), (3, 13)):        # a real world change away from the arm
+        pb[18:, r * 16 + c] = -pa[18:, r * 16 + c]
+    sp = spatial_diff(pa, pb, path, (0, 30), (0, 30), fps=10, ra=ra, rb=rb)
+    assert [it["kind"] for it in sp["items"]] == ["END DIFF"]
+    assert sp["items"][0]["box"][0] >= 12 / 16 - 1e-3
+
+
+def test_arm_passing_over_a_wrong_spot_keeps_its_start_time():
+    """A spot wrong from step 10; the arm hides it at steps 20-24 -> END DIFF still starts at step 10, not 25."""
+    pa = _norm_patches(40, seed=8)
+    pb = pa.copy()
+    for r, c in ((10, 6), (10, 7), (11, 6), (11, 7)):
+        pb[10:, r * 16 + c] = -pa[10:, r * 16 + c]
+    ra, rb = np.zeros((40, 16, 16), np.float32), np.zeros((40, 16, 16), np.float32)
+    rb[20:25, 10:12, 6:8] = 1.0
+    path = [(i, i) for i in range(40)]
+    sp = spatial_diff(pa, pb, path, (0, 40), (0, 40), fps=10, ra=ra, rb=rb)
+    assert [it["kind"] for it in sp["items"]] == ["END DIFF"]
+    assert 9 <= sp["items"][0]["step"] <= 11
+
+
+def test_each_separate_end_spot_is_its_own_end_diff():
+    """Two wrong spots far apart (two misplaced plates, placed at different times) -> two END DIFFs, own box and time."""
+    pa = _norm_patches(40, seed=7)
+    pb = pa.copy()
+    for r, c in ((10, 1), (10, 2), (11, 1), (11, 2)):
+        pb[15:, r * 16 + c] = -pa[15:, r * 16 + c]
+    for r, c in ((10, 12), (10, 13), (11, 12), (11, 13)):
+        pb[30:, r * 16 + c] = -pa[30:, r * 16 + c]
+    path = [(i, i) for i in range(40)]
+    ends = [it for it in spatial_diff(pa, pb, path, (0, 40), (0, 40), fps=10)["items"] if it["kind"] == "END DIFF"]
+    assert len(ends) == 2
+    left, right = sorted(ends, key=lambda it: it["box"][0])
+    assert left["box"][2] <= 3 / 16 + 1e-3 and right["box"][0] >= 12 / 16 - 1e-3
+    assert 14 <= left["step"] <= 16 and 29 <= right["step"] <= 31
+
+
 def test_color_swap_caught_by_chroma_grid():
     """Same DINOv2 patches, but a new blue vs green region at the end emits END DIFF via CIE Lab chroma."""
     pa = _norm_patches(20, seed=3)

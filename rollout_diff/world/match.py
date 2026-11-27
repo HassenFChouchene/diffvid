@@ -283,11 +283,38 @@ def match_world_changes(wa, wb, known_b=()):
     )
 
 
-def match_with_refs(w_refs, wb, min_share=0.5):
+def match_with_refs(w_refs, wb, min_share=0.5, match_model=None):
     """B against one or more good runs. w_refs[0] is A. With more good runs:
       - an A change counts only if at least `min_share` of all good runs make it (drops one-off noise in A);
-      - a B change is EXTRA only if no good run makes it."""
+      - a B change is EXTRA only if no good run makes it.
+    When `match_model` (an optional Stage 3 matcher callable) is provided, replaces the hand-made matching rules after the SETUP DIFF check."""
     wa, others = w_refs[0], list(w_refs[1:])
+    if match_model is not None:
+        Fa0, Fb0 = wa.get("F0"), wb.get("F0")
+        if Fa0 is not None and Fb0 is not None:
+            both_v = wa["valid_cell"] & wb["valid_cell"]
+            if int(both_v.sum()) >= 32:
+                scene_sim = float(np.median((Fa0[both_v] * Fb0[both_v]).sum(-1)))
+                if scene_sim < 0.50:
+                    return dict(
+                        findings=[dict(
+                            kind="SETUP DIFF",
+                            score=round(1.0 - scene_sim, 2),
+                            box=None,
+                            info=True,
+                            detail=f"different camera viewpoint or room between A and B "
+                                   f"(scene similarity {scene_sim:.2f} < 0.50) — world-diff requires a shared fixed camera",
+                        )],
+                        flagged=False,
+                        score=0.0,
+                        heat_end=np.zeros((G, G), np.float32),
+                        matched=[],
+                        scene_sim=scene_sim,
+                        events_a=wa["events"],
+                    )
+        res = match_model(w_refs, wb)
+        res.setdefault("events_a", wa["events"])
+        return res
     if not others:
         return dict(match_world_changes(wa, wb), events_a=wa["events"])
     seen = np.ones(len(wa["events"]))

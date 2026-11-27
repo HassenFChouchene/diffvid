@@ -296,8 +296,28 @@ def _combined_patch_diff(Xa, Xb, La=None, Lb=None, rad=1, chroma_scale=SPATIAL_C
     return dp
 
 
+def robot_cover(mask_fn, frames, grid=16, chunk=32):
+    """(N, grid, grid) share of each patch the robot covers, per frame, from a robot cut-out model
+    `mask_fn(frames, idx, run_motion) -> (K, H, W) bool` (the same hook as world_diff's mask_model)."""
+    from .world.plates import _frame_motion_envelope
+    mot = _frame_motion_envelope(frames)
+    out = []
+    for s in range(0, len(frames), chunk):
+        for m in mask_fn(frames, np.arange(s, min(s + chunk, len(frames))), mot):
+            out.append(cv2.resize(m.astype(np.float32), (grid, grid), interpolation=cv2.INTER_AREA))
+    return np.stack(out)
+
+
+def _robot_cells(cover, thr=0.1):
+    """(S, G, G) robot cover -> cells not to compare: touched by the robot, plus a 1-cell ring (the 3x3 patch
+    tolerance lets a neighbouring arm cell leak in)."""
+    k = np.ones((3, 3), np.uint8)
+    return np.stack([cv2.dilate((c > thr).astype(np.uint8), k) > 0 for c in cover])
+
+
 def spatial_diff(pa, pb, path, trim_a, trim_b, fps, la=None, lb=None,
-                 end_thr=SPATIAL_END_THR, mid_thr=SPATIAL_MID_THR, setup_thr=SPATIAL_SETUP_THR, rad=1):
+                 end_thr=SPATIAL_END_THR, mid_thr=SPATIAL_MID_THR, setup_thr=SPATIAL_SETUP_THR, rad=1,
+                 ra=None, rb=None):
     """Locate WHERE (16x16 grid) and WHEN along the DTW path B diverges visually from A.
 
     Uses baseline-subtracted emergent diff: M_new(s) = max(0, M(s) - M_init), where M(s) combines
@@ -306,6 +326,8 @@ def spatial_diff(pa, pb, path, trim_a, trim_b, fps, la=None, lb=None,
       - SETUP DIFF   (info): regions that already differed at t=0 before motion began
       - MID-RUN DIFF:        localized region/trajectory divergence lasting >= 0.5 s mid-run
       - END DIFF:            persistent divergence that stays different until the end of the run
+    `ra`, `rb` (from `robot_cover`): cells the robot covers in A's or B's frame are not compared, so an arm in
+    another pose is not a difference.
     """
     G = int(round(pa.shape[1] ** 0.5))
     pa_g = pa.reshape(len(pa), G, G, -1).astype(np.float32)
@@ -324,6 +346,14 @@ def spatial_diff(pa, pb, path, trim_a, trim_b, fps, la=None, lb=None,
     Lb = lb[jb] if lb is not None else None
     M = _combined_patch_diff(pa_g[ia], pb_g[jb], La, Lb, rad=rad)
     M_new = np.clip(M - M0, 0.0, None)
+    M_seen = M_new                     # for END DIFF timing: a cell hidden by the arm keeps its last seen value
+    if ra is not None and rb is not None:
+        skip = _robot_cells(np.maximum(ra[ia], rb[jb]))
+        M_new[skip] = 0.0
+        M0 = M0 * ~_robot_cells(np.maximum(ra[:k0], rb[:k0]).max(0, keepdims=True))
+        last = np.where(skip, 0, np.arange(len(skip))[:, None, None])
+        np.maximum.accumulate(last, axis=0, out=last)
+        M_seen = np.take_along_axis(M_new, last, axis=0)
 
     S = len(path)
     flat = M_new.reshape(S, -1)
@@ -358,31 +388,35 @@ def spatial_diff(pa, pb, path, trim_a, trim_b, fps, la=None, lb=None,
     end_score = float(np.sort(end_map.ravel())[-k_top:].mean())
     end_s0 = S
     if end_score >= end_thr:
-        box, _ = _hot_region(end_map, rel=0.60, floor=0.30)
-        hot_mask = end_map >= max(0.35, 0.50 * float(end_map.max()))
-        if not hot_mask.any():
-            hot_mask = end_map >= float(end_map.max()) * 0.99
-        vals = M_new[:, hot_mask]
-        k_reg = min(4, vals.shape[1])
-        reg_curve = np.sort(vals, axis=1)[:, -k_reg:].mean(1)
-        reg_smooth = _medfilt1d(reg_curve, k=min(5, S if S % 2 == 1 else max(1, S - 1)))
+        # Every clearly different spot gets its own END DIFF with its own start time (e.g. each misplaced plate):
+        # the hottest spot always, other separate spots when they alone pass end_thr.
+        n_parts, lab = cv2.connectedComponents((end_map >= max(0.30, 0.60 * float(end_map.max()))).astype(np.uint8),
+                                               connectivity=8)
+        parts = sorted((lab == k for k in range(1, n_parts)), key=lambda p: -float(end_map[p].max()))
+        parts = parts[:1] + [p for p in parts[1:] if float(end_map[p].max()) >= end_thr]
         start_thr = min(0.35, 0.78 * end_thr)
-        below = np.flatnonzero(reg_smooth < start_thr)
-        s0 = int(below[-1] + 1) if len(below) else 0
-        s0 = min(s0, S - 1)
-        end_s0 = s0
-        items.append(dict(
-            kind="END DIFF",
-            a=[int(ia[s0] - sa), int(ia[-1] - sa)],
-            b=[int(jb[s0] - sb), int(jb[-1] - sb)],
-            step=s0,
-            end_step=S - 1,
-            peak_step=S - 1,
-            score=round(end_score, 3),
-            thr=round(float(end_thr), 3),
-            box=box,
-            frames=int(S - s0),
-        ))
+        for n_part, part in enumerate(parts):
+            ys, xs = np.nonzero(part)
+            box = [round(float(xs.min()) / G, 4), round(float(ys.min()) / G, 4),
+                   round(float(xs.max() + 1) / G, 4), round(float(ys.max() + 1) / G, 4)]
+            vals = M_seen[:, part]
+            reg_curve = np.sort(vals, axis=1)[:, -min(4, vals.shape[1]):].mean(1)
+            reg_smooth = _medfilt1d(reg_curve, k=min(5, S if S % 2 == 1 else max(1, S - 1)))
+            below = np.flatnonzero(reg_smooth < start_thr)
+            s0 = min(int(below[-1] + 1) if len(below) else 0, S - 1)
+            end_s0 = min(end_s0, s0)
+            items.append(dict(
+                kind="END DIFF",
+                a=[int(ia[s0] - sa), int(ia[-1] - sa)],
+                b=[int(jb[s0] - sb), int(jb[-1] - sb)],
+                step=s0,
+                end_step=S - 1,
+                peak_step=S - 1,
+                score=round(end_score if n_part == 0 else float(np.sort(end_map[part])[-k_top:].mean()), 3),
+                thr=round(float(end_thr), 3),
+                box=box,
+                frames=int(S - s0),
+            ))
 
     # 3. MID-RUN DIFF: transient trajectory/arm/object divergences lasting >= 0.5 s before end_s0
     if end_s0 > 2:
@@ -419,27 +453,20 @@ def spatial_diff(pa, pb, path, trim_a, trim_b, fps, la=None, lb=None,
     # Order execution diffs chronologically (keep SETUP DIFF first if present)
     items.sort(key=lambda it: (0 if it["kind"] == "SETUP DIFF" else 1, it["step"]))
 
-    # Up to 3 well-separated peak-divergence keyframes for the HTML summary strip
+    # Up to 3 well-separated keyframes for the HTML summary strip, only for reported differences (raw peaks below
+    # the alarm levels drew boxes on quiet runs)
     min_sep = max(fps * 2, S // 6, 1)
     candidates = []
     for it in items:
         if it["kind"] == "END DIFF":
-            candidates.append((it["step"], float(curve[it["step"]]), "End diff starts"))
-            candidates.append((S - 1, end_score, "End state"))
+            candidates.append((it["step"], float(it["score"]), "End diff starts", it["box"]))
+            candidates.append((S - 1, float(it["score"]), "End state", it["box"]))
         elif it["kind"] == "MID-RUN DIFF":
-            candidates.append((it["peak_step"], float(it["score"]), "Mid-run diff"))
-    order = np.argsort(curve)[::-1]
-    for s in order:
-        s = int(s)
-        if curve[s] < 0.25:
-            break
-        candidates.append((s, float(curve[s]), "Peak diff"))
-        if len(candidates) >= 24:
-            break
+            candidates.append((it["peak_step"], float(it["score"]), "Mid-run diff", None))
     peaks = []
-    for s, sc, lbl in candidates:
+    for s, sc, lbl, box in candidates:
         if all(abs(s - p["step"]) >= min_sep for p in peaks):
-            pbox, _ = _hot_region(M_new[s], rel=0.60, floor=0.25)
+            pbox = box or _hot_region(M_new[s], rel=0.60, floor=0.25)[0]
             peaks.append(dict(step=int(s), score=round(float(sc), 3), label=lbl, box=pbox))
             if len(peaks) >= 3:
                 break
@@ -484,10 +511,11 @@ def _fp(run):
 
 
 def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
-            spatial_thr=SPATIAL_END_THR, mid_thr=SPATIAL_MID_THR):
+            spatial_thr=SPATIAL_END_THR, mid_thr=SPATIAL_MID_THR, robot=None):
     """Line up run B against run A (frames, or fingerprints from `fingerprints` to skip the model).
     Returns a dict with the path, labels, grouped items, trims, and (when full patches are available)
-    spatial diff maps + SETUP DIFF / MID-RUN DIFF / END DIFF items."""
+    spatial diff maps + SETUP DIFF / MID-RUN DIFF / END DIFF items. `robot`: a robot cut-out model (see
+    `robot_cover`); the spatial diff then skips the cells the robot covers."""
     ga, pa = _fp(fa)
     gb, pb = _fp(fb)
     ends = dict(first_a=pa[0], last_a=pa[-1], last_b=pb[-1])      # patch tokens for the end-state check
@@ -505,8 +533,11 @@ def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
     if spatial and len(pa) == len(ga) and len(pb) == len(gb) and pa.ndim == 3 and pa.shape[1] == 256:
         la = lab_grid(fa) if isinstance(fa, np.ndarray) else None
         lb = lab_grid(fb) if isinstance(fb, np.ndarray) else None
+        ra = rb = None
+        if robot is not None and isinstance(fa, np.ndarray) and isinstance(fb, np.ndarray):
+            ra, rb = robot_cover(robot, fa), robot_cover(robot, fb)
         sp = spatial_diff(pa, pb, path, (sa, ea), (sb, eb), fps, la=la, lb=lb,
-                          end_thr=spatial_thr, mid_thr=mid_thr)
+                          end_thr=spatial_thr, mid_thr=mid_thr, ra=ra, rb=rb)
     return dict(path=path, hunks=hunks, items=group_hunks(hunks, path), trim_a=(sa, ea), trim_b=(sb, eb),
                 len_a=len(ga), len_b=len(gb), fps=fps, fp=fp, alike=alike,
                 cost=[float(D[p]) for p in path], spatial=sp,

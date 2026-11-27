@@ -297,6 +297,8 @@ const offCvs = document.createElement("canvas");
 offCvs.width = G; offCvs.height = G;
 const offCtx = offCvs.getContext("2d");
 
+const BOXED = new Set(["END DIFF", "MID-RUN DIFF", "UNUSUAL"]);
+
 function heatRGBA(v) {
   if (v < 0.22) return [0, 0, 0, 0];
   const t = Math.min(1, (v - 0.22) / 0.65);
@@ -354,10 +356,12 @@ function drawOverlay(cvs, img, s, mode) {
     ctx.imageSmoothingEnabled = true;
     ctx.drawImage(offCvs, 0, 0, w, h);
   }
-  const box = pinnedBox || peakBoxForStep(s);
+  // a moving box only while a reported difference is on: raw per-frame peaks below the alarm levels are noise
+  const live = D.items.find(it => !it.info && BOXED.has(it.kind) && it.steps[0] <= s && s <= it.steps[1]);
+  const box = pinnedBox || (live ? peakBoxForStep(s) : null);
   if (box) {
     const [x0, y0, x1, y1] = box;
-    ctx.strokeStyle = pinnedBox ? pinnedColor : "#ff2d55";
+    ctx.strokeStyle = pinnedBox ? pinnedColor : live.color;
     ctx.lineWidth = Math.max(2, Math.round(w / 130));
     ctx.strokeRect(x0 * w, y0 * h, (x1 - x0) * w, (y1 - y0) * h);
   }
@@ -480,10 +484,11 @@ D.items.forEach((it, idx) => {
   }
 });
 
-if (SP && SP.peaks && SP.peaks.length) {
+const PEAKS = SP && SP.peaks ? SP.peaks.filter(pk => pk.label !== "Peak diff") : [];
+if (PEAKS.length) {
   document.getElementById("peaks-card").style.display = "";
   const container = document.getElementById("peaks");
-  SP.peaks.forEach(pk => {
+  PEAKS.forEach(pk => {
     const [i, j] = D.path[pk.step];
     const card = document.createElement("button");
     card.className = "peak-card";

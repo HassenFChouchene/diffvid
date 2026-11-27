@@ -69,27 +69,43 @@ def _camera_motion_score(frames):
 def _median_edge_kept(frames):
     """Share of the frames' edge strength that survives in the per-pixel median over the video. A fixed camera keeps
     its background edges (0.62 to 0.95 measured on 17 laptop cameras, also a blank sheet); a moving camera blurs them
-    (wrist 0.48). The second vote, because RANSAC alone can lock onto the moving arm on a blank table (0.080)."""
+    (wrist 0.48). Also checks the top 65% alone so static bottom-mounted white gripper jaws cannot inflate the score."""
     if len(frames) < 4:
         return 1.0
-    idx = np.linspace(0, len(frames) - 1, 24).astype(int)
+    idx = np.linspace(0, len(frames) - 1, min(len(frames), 24)).astype(int)
     g = np.stack([cv2.cvtColor(cv2.resize(frames[k], (240, 180), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
                   for k in idx]).astype(np.float32)
     edge = lambda x: float(np.hypot(cv2.Sobel(x, cv2.CV_32F, 1, 0), cv2.Sobel(x, cv2.CV_32F, 0, 1)).mean())
-    return edge(np.median(g, 0)) / max(float(np.mean([edge(x) for x in g])), 1e-6)
+    kept_full = edge(np.median(g, 0)) / max(float(np.mean([edge(x) for x in g])), 1e-6)
+    top = g[:, :117, :]                                              # top 65%: excludes static bottom gripper jaws
+    kept_top = edge(np.median(top, 0)) / max(float(np.mean([edge(x) for x in top])), 1e-6)
+    return min(kept_full, kept_top)
 
 
 def moving_camera(frames):
-    """(moving?, RANSAC shift, median edges kept): moving when global shift is extreme (>= MOVING_CAM_HARD_THR,
-    catching wrist cameras whose static white gripper keeps median edges high) or when both moderate shift
-    (>= MOVING_CAM_THR) and blurred median edges (< MEDIAN_KEPT_THR) agree."""
-    shift = _camera_motion_score(frames)
+    """(moving?, global shift, median edges kept): checks full frame AND top 65% (plus a wider 7-frame stride on
+    top 65% for slow wrist cameras) so static bottom-mounted gripper jaws can neither drag down RANSAC shift nor
+    inflate median edge preservation, while blank upper walls on fixed cameras stay untouched."""
+    s_full = _camera_motion_score(frames)
+    h = frames.shape[1]
+    top65 = frames[:, :max(32, int(h * 0.65))] if h >= 48 else frames
+    s_top = _camera_motion_score(top65)
+    idx7 = np.linspace(0, len(frames) - 1, min(len(frames), 7)).astype(int)
+    s_wide = _camera_motion_score(top65[idx7]) if len(frames) >= 7 else 0.0
+    # When full-frame RANSAC is rock-solid static (<0.008), only trust top65 if it also moves consistently step-to-step
+    if s_full >= 0.008:
+        shift = max(s_full, s_top, 0.5 * s_wide)
+    else:
+        shift = max(s_full, s_top if s_top >= MOVING_CAM_THR else 0.0)
     kept = _median_edge_kept(frames) if shift >= MOVING_CAM_THR else 1.0
-    is_mv = (shift >= MOVING_CAM_HARD_THR) or (shift >= MOVING_CAM_THR and kept < MEDIAN_KEPT_THR)
+    hard = (s_full >= MOVING_CAM_HARD_THR) or (
+        s_full >= 0.008 and shift >= MOVING_CAM_HARD_THR and (s_wide >= 0.16 or kept < 0.72)
+    )
+    is_mv = hard or (shift >= MOVING_CAM_THR and kept < MEDIAN_KEPT_THR)
     return is_mv, shift, kept
 
 
-def compare_world(fa, fb, use_robot_mask=True, goods=(), change_model=None, mask_model=None):
+def compare_world(fa, fb, use_robot_mask=True, goods=(), change_model=None, mask_model=None, match_model=None):
     """End-to-end blind world-change comparison of B against A (plus optional more good runs `goods`)."""
     mv_a, cm_a, kept_a = moving_camera(fa)
     mv_b, cm_b, kept_b = moving_camera(fb)
@@ -116,7 +132,7 @@ def compare_world(fa, fb, use_robot_mask=True, goods=(), change_model=None, mask
     kw = dict(use_robot_mask=use_robot_mask, change_model=change_model, mask_model=mask_model)
     wa, wb = extract_world_changes(fa, **kw), extract_world_changes(fb, **kw)
     wg = [extract_world_changes(g, **kw) for g in goods]
-    res = match_with_refs([wa] + wg, wb)
+    res = match_with_refs([wa] + wg, wb, match_model=match_model)
     res["world_a"] = wa
     res["world_b"] = wb
     res["cam_motion"] = (cm_a, cm_b)

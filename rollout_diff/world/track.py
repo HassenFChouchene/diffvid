@@ -120,7 +120,7 @@ def _region_onset(frames, start_plate, end_plate, mask_g):
     return int(min(len(frames) - 1, below[-1] + 1)) if len(below) else 0
 
 
-def spot_world(fa, fb, res, use_robot_mask=True, goods=(), change_model=None, mask_model=None):
+def spot_world(fa, fb, res, use_robot_mask=True, goods=(), change_model=None, mask_model=None, match_model=None):
     """Adapter from compare_world() to rollout-diff's HTML report `spatial` dictionary.
 
     Fixes two critical UX pitfalls:
@@ -132,7 +132,7 @@ def spot_world(fa, fb, res, use_robot_mask=True, goods=(), change_model=None, ma
          spill or drop happens, not just the last frame.
     """
     wres = compare_world(fa, fb, use_robot_mask=use_robot_mask, goods=goods,
-                         change_model=change_model, mask_model=mask_model)
+                         change_model=change_model, mask_model=mask_model, match_model=match_model)
     wa, wb = wres["world_a"], wres["world_b"]
     fps = res.get("fps", 10)
     sa, ea = res["trim_a"]

@@ -148,5 +148,7 @@ def extract_world_changes(frames, use_robot_mask=True, change_model=None, plates
         F1=F1,
         F_raw0=F_raw0,
         F_raw1=F_raw1,
+        lab0=lab0.astype(np.float16),
+        lab1=lab1.astype(np.float16),
         events=events,
     )

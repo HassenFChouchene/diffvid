@@ -231,6 +231,22 @@ def test_moving_wrist_camera_detected_cleanly_without_gpu():
     assert "wrist camera" in out["findings"][0]["detail"]
     assert float(out["heat_end"].max()) == 0.0
 
+    # Slow wrist camera with huge high-contrast static white gripper jaws glued to the bottom 35%
+    # (like so101_pill_sorting): top 65% + wide stride must still detect it as moving!
+    slow_wrist = []
+    for k in range(24):
+        x0 = int(k * 3.5)
+        y0 = int(k * 2.5)
+        fr = canvas[y0:y0 + 180, x0:x0 + 240].copy()
+        fr[120:, 20:95] = 250
+        fr[120:, 145:220] = 250
+        fr[120:, 95:145] = 15
+        slow_wrist.append(fr)
+    slow_wrist = np.stack(slow_wrist)
+    mv_slow, sh_slow, kpt_slow = wd.moving_camera(slow_wrist)
+    assert mv_slow, f"slow wrist cam with static bottom gripper missed: shift={sh_slow:.3f}, kept={kpt_slow:.2f}"
+    assert not wd.moving_camera(fixed)[0]
+
 
 def test_report_summary_recognizes_world_diff_kinds():
     """SAME OUTCOME is info-only (PASS / NO DIFF); MISSING OUTCOME / EXTRA CHANGE -> FAIL."""
