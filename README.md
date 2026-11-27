@@ -206,7 +206,7 @@ A person's timing varies by about ±0.15 s per second of task, and some good run
 | `--world-diff` | compare what each run changed in the world (needs `pip install -e ".[world]"`) |
 | `--channels` | enable 32 × 32 robot-free `OBJECT DIFF` and LeRobot joint-state `ARM DIFF` (automatic with `--mask-model`; disable with `--no-channels`) |
 | `--arm-diff` | opt into experimental video-only visual `ARM DIFF` (for arm-only tasks without joint data) |
-| `--also GOOD …` | more good runs: normal variation between good runs is not reported |
+| `--also GOOD …` | more good runs: normal variation between good runs is not reported (works with `--world-diff`, `--channels`, and `--mask-model`) |
 | `--cam NAME` | camera of a LeRobot dataset (`side`, `top`, …) |
 | `--fp global\|residual` | timing fingerprint; `residual` when the robot is small in the picture |
 | `--min SECONDS` | hide timing items shorter than this (default 1 s) |
@@ -249,7 +249,7 @@ rollout_diff/          the package
   report.py, cli.py    HTML report, command line
 space/                 Gradio web app ready for Hugging Face Spaces (pre-computed examples + 30 s upload cap)
 examples/              rollout_diff_colab.ipynb (Open in Colab) and make_demo_gif.py
-tests/                 python -m pytest tests  (43 fast CPU tests; no GPU or model download needed)
+tests/                 python -m pytest tests  (44 fast CPU tests; no GPU or model download needed)
 examples/              make_demo_gif.py: the animations in this README (--world-diff for the world diff)
 experiments/           the scripts behind the timing results
 docs/PLAN.md           development log of the timing diff

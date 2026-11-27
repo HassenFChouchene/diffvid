@@ -88,3 +88,25 @@ def patch_tokens_reg(imgs):
         out = model.forward_features(x.half() if use_half else x)["x_norm_patchtokens"].float()
         out = torch.nn.functional.normalize(out, dim=-1).cpu().numpy()
     return out.reshape(len(imgs), G, G, -1)
+
+
+def patch_tokens_reg_layers(imgs, layers=(9, 11)):
+    """(K, H, W, 3) uint8 RGB -> (K, L, G, G, 384) L2-normalized float32 intermediate DINOv2-reg tokens
+    in a single forward pass (Dinomaly multi-layer fusion, zero extra backbone cost)."""
+    import torch
+    sq = np.stack([cv2.resize(im, (GRID_SIZE, GRID_SIZE), interpolation=cv2.INTER_AREA) for im in imgs])
+    model = _dinov2_reg()
+    dev = next(model.parameters()).device
+    use_half = next(model.parameters()).dtype == torch.float16
+    mean = torch.tensor([0.485, 0.456, 0.406], device=dev).view(1, 3, 1, 1)
+    std = torch.tensor([0.229, 0.224, 0.225], device=dev).view(1, 3, 1, 1)
+    with torch.no_grad():
+        x = torch.as_tensor(sq, device=dev).permute(0, 3, 1, 2).float() / 255.0
+        x = (x - mean) / std
+        feats = model.get_intermediate_layers(x.half() if use_half else x, n=layers, norm=True)
+        stacked = []
+        for f in feats:
+            f = f[:, -G * G:, :].float()
+            f = torch.nn.functional.normalize(f, dim=-1).cpu().numpy()
+            stacked.append(f.reshape(len(imgs), G, G, -1))
+    return np.stack(stacked, axis=1)

@@ -214,7 +214,10 @@ def main(argv=None):
         elif use_channels:
             model_note = ["OBJECT DIFF (32x32 plates) + REST DIFF + TIMING"]
         if use_channels:
-            kw.update(channels=True, arm_diff=bool(args.arm_diff), spec_a=args.a, spec_b=args.b)
+            goods = [load_run(g, args.fps, args.cam) for g in args.also]
+            kw.update(channels=True, arm_diff=bool(args.arm_diff), spec_a=args.a, spec_b=args.b, goods=goods)
+            if goods:
+                model_note.append(f"multi-ref object memory bank ({1 + len(goods)} good runs)")
         res = compare(fa, fb, fps=args.fps, fp=args.fp, alike=args.alike, idle=args.idle, **kw)
     floor_items = check_floor(res, floor, args.end_check) if floor else None
     obj_items, notes = None, model_note

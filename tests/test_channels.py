@@ -130,3 +130,38 @@ def test_merge_channel_items_upgrades_overlapping_end_diffs_without_duplicates()
     # Inherited earliest onset step=12 from replaced END DIFF fragments
     assert merged[0]["step"] == 12 and merged[0]["b"] == [12, 49]
     assert merged[1]["detail"] == "arm distinct"
+
+
+def test_multilayer_and_multiref_memory_bank_suppresses_normal_variation():
+    """Dinomaly 4D multi-layer tokens + AnomalyDINO extra_goods_tokens suppress normal variation while keeping real diffs."""
+    rng = np.random.default_rng(19)
+    bg_vec = rng.standard_normal(16).astype(np.float32)
+    bg_vec /= np.linalg.norm(bg_vec)
+    bg = np.broadcast_to(bg_vec, (2, 32, 32, 16)).copy()  # L=2 layers (e.g. blocks 9 & 11)
+    var_vec = -bg_vec
+    real_vec = rng.standard_normal(16).astype(np.float32)
+    real_vec -= np.dot(real_vec, bg_vec) * bg_vec
+    real_vec /= np.linalg.norm(real_vec)
+
+    # Good ref A has nothing extra; good ref G2 naturally places an item at [4:10, 4:10]
+    Fa0 = bg.copy(); Fa1 = bg.copy()
+    Fg0 = bg.copy(); Fg1 = bg.copy(); Fg1[:, 4:10, 4:10] = var_vec
+    # Run B has BOTH the harmless variation [4:10, 4:10] (seen in G2) AND a real extra object at [18:24, 18:24]
+    Fb0 = bg.copy(); Fb1 = bg.copy()
+    Fb1[:, 4:10, 4:10] = var_vec
+    Fb1[:, 18:24, 18:24] = real_vec
+
+    dummy_im = np.zeros((64, 64, 3), np.uint8)
+    valid = np.ones((64, 64), bool)
+    pl = dict(start_plate=dummy_im, end_plate=dummy_im, valid_start=valid, valid_end=valid, valid_world=valid)
+    res = dict(fps=10, path=[(i, i) for i in range(20)], trim_a=(0, 20), trim_b=(0, 20))
+
+    # 1-ref sees both spots (2 diffs)
+    one_ref = compare_objects(None, None, res, plates_tokens=(pl, pl, Fa0, Fa1, Fb0, Fb1))
+    assert len(one_ref) == 2
+
+    # 2-ref memory bank (A + G2) suppresses [4:10, 4:10] and reports ONLY the real diff at [18:24, 18:24]
+    multi_ref = compare_objects(None, None, res, plates_tokens=(pl, pl, Fa0, Fa1, Fb0, Fb1),
+                                extra_goods_tokens=[(pl, Fg0, Fg1)])
+    assert len(multi_ref) == 1
+    assert multi_ref[0]["box"][0] >= 0.5 and multi_ref[0]["box"][1] >= 0.5

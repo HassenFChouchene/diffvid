@@ -22,6 +22,7 @@ SPATIAL_SPOT_THR = 0.35     # ... and a spot besides the hottest needs a cell th
 SPATIAL_SPOT_CELLS = 3      # ... and this many cells (1-2 cell spots on the 16x16 grid were mostly fragments)
 SPATIAL_SPOT_GAP_S = 2.0    # nearby cells that became different more than this apart are separate spots
 SPATIAL_CHROMA_SCALE = 60.0 # CIE Lab Delta ab divisor to match [0..1] DINOv2 cosine distance scale
+SPATIAL_ROBOT_RING = 1      # cells around the robot that are not compared either (the patch tolerance leaks into them)
 
 
 # ---------------------------------------------------------------- reading runs
@@ -308,9 +309,9 @@ def robot_cover(mask_fn, frames, grid=16, chunk=32):
 
 
 def _robot_cells(cover, thr=0.1):
-    """(S, G, G) robot cover -> cells not to compare: touched by the robot, plus a 1-cell ring (the 3x3 patch
-    tolerance lets a neighbouring arm cell leak in)."""
-    k = np.ones((3, 3), np.uint8)
+    """(S, G, G) robot cover -> cells not to compare: touched by the robot, plus a SPATIAL_ROBOT_RING-cell ring (the
+    3x3 patch tolerance lets a neighbouring arm cell leak in)."""
+    k = np.ones((2 * SPATIAL_ROBOT_RING + 1,) * 2, np.uint8)
     return np.stack([cv2.dilate((c > thr).astype(np.uint8), k) > 0 for c in cover])
 
 
@@ -642,7 +643,7 @@ def start_scene_score(first_a, first_b, first_ga=None, first_gb=None, rad=1):
 
 def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
             spatial_thr=SPATIAL_END_THR, mid_thr=SPATIAL_MID_THR, robot=None,
-            channels=False, arm_diff=False, spec_a=None, spec_b=None):
+            channels=False, arm_diff=False, spec_a=None, spec_b=None, goods=None):
     """Line up run B against run A (frames, or fingerprints from `fingerprints` to skip the model).
     Returns a dict with the path, labels, grouped items, trims, and (when full patches are available)
     spatial diff maps + SETUP DIFF / MID-RUN DIFF / END DIFF items. `robot`: a robot cut-out model (see
@@ -681,7 +682,9 @@ def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
             from .arm_diff import compare_arms
             from .object_diff import compare_objects, merge_channel_items
             stub = dict(path=path, trim_a=(sa, ea), trim_b=(sb, eb), fps=fps)
-            obj_items = compare_objects(fa, fb, stub, mask_model=robot, ra=ra, rb=rb)
+            extra_g = [(gf, robot_cover(robot, gf) if robot is not None else None)
+                       for gf in (goods or []) if isinstance(gf, np.ndarray)]
+            obj_items = compare_objects(fa, fb, stub, mask_model=robot, ra=ra, rb=rb, extra_goods=extra_g)
             merged = merge_channel_items(sp["items"], obj_items=obj_items, fps=fps)
             has_end = any(it["kind"] in ("END DIFF", "OBJECT DIFF") for it in merged)
             arm_items = compare_arms(fa, fb, stub, ra=ra, rb=rb, pa=pa, pb=pb, la=la, lb=lb,

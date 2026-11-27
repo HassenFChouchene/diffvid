@@ -19,13 +19,14 @@ import numpy as np
 
 from .world.config import G
 from .world.match import _box3_smooth, _tol_diff_map
-from .world.models import patch_tokens_reg
+from .world.models import patch_tokens_reg_layers
 from .world.plates import _still_mask, build_plates
 from .world.track import _region_onset
 
-OBJ_SEED_THR = 0.43       # 32x32 DINOv2-reg peak threshold (after setup subtraction)
-OBJ_SM_THR = 0.36         # 3x3 smoothed peak threshold (rejects 1-4 cell arm-halo specks)
-OBJ_GROW_THR = 0.30       # connected component grow threshold on 32x32 grid
+OBJ_LAYERS = (9, 11)      # Dinomaly-style upper-middle + final DINOv2-reg blocks (1 forward pass)
+OBJ_SEED_THR = 0.39       # 32x32 multi-layer DINOv2-reg peak threshold (after setup subtraction)
+OBJ_SM_THR = 0.31         # 3x3 smoothed peak threshold (rejects 1-4 cell arm-halo specks)
+OBJ_GROW_THR = 0.27       # connected component grow threshold on 32x32 grid
 OBJ_MIN_CELLS = 6         # minimum 32x32 cells (~0.6% of frame); allows 3-5 cells if peak >= 0.62
 OBJ_SMALL_PEAK = 0.62
 OBJ_MOVE_SIM_THR = 0.52   # cosine similarity between a vanished-in-B and appeared-in-B object -> MOVED
@@ -84,14 +85,19 @@ def _sharp_plates(frames, rob=None, mask_model=None):
 def _pair_diff_32(im0, im1, F0, F1, rad=2):
     """Bidirectional 32x32 DINOv2-reg patch cosine distance with +-rad physical shift tolerance.
 
-    Uses pure semantic DINOv2-reg features (omitting raw luminance/chroma spikes that alarm on specular
-    glare or 5% colorful-object shifts; pure color swaps are still caught by spatial_diff's Lab grid).
+    Supports both single-layer (G, G, D) and multi-layer (L, G, G, D) token tensors (averaged equally
+    across layers, Dinomaly-style). Uses pure semantic+geometric DINOv2-reg features without raw glare spikes.
     """
+    if F0.ndim == 4:
+        maps = [np.maximum(_tol_diff_map(F0[l], F1[l], rad=rad), _tol_diff_map(F1[l], F0[l], rad=rad))
+                for l in range(len(F0))]
+        return np.mean(maps, axis=0).astype(np.float32)
     return np.maximum(_tol_diff_map(F0, F1, rad=rad), _tol_diff_map(F1, F0, rad=rad)).astype(np.float32)
 
 
 def _norm_vec(F, mask):
-    v = F[mask].mean(0)
+    F_use = F[-1] if F.ndim == 4 else F
+    v = F_use[mask].mean(0)
     return v / max(float(np.linalg.norm(v)), 1e-8)
 
 
@@ -158,10 +164,14 @@ def _summarize_track(track, rob, fps=10):
                 lost=lost, lost_frame=int(solid_idx[-1]) if (lost and len(solid_idx)) else None, last_box=last_box)
 
 
-def compare_objects(fa, fb, res, mask_model=None, ra=None, rb=None, plates_tokens=None):
+def compare_objects(fa, fb, res, mask_model=None, ra=None, rb=None, plates_tokens=None,
+                    extra_goods=None, extra_goods_tokens=None):
     """Fast 32x32 robot-free object-level diff between same-scene runs A and B.
 
-    `plates_tokens`: optional precomputed `(pa, pb, Fa0, Fa1, Fb0, Fb1)` tuple for instant cached benchmarking.
+    Uses Dinomaly-style multi-layer DINOv2-reg features (layers 9 & 11 in one forward pass).
+    When additional good runs are provided via `extra_goods` (list of `(frames, rob)` tuples) or
+    `extra_goods_tokens` (list of `(plate_dict, F0, F1)` tuples), applies an AnomalyDINO-style patch
+    memory bank (cell-wise min emergent distance across all good references) to suppress normal variation.
     Returns a list of `OBJECT DIFF` item dicts with plain-English object descriptions (no VLM).
     """
     fps = res.get("fps", 10)
@@ -180,7 +190,9 @@ def compare_objects(fa, fb, res, mask_model=None, ra=None, rb=None, plates_token
             return []
         pa = _sharp_plates(fa, rob=ra, mask_model=mask_model)
         pb = _sharp_plates(fb, rob=rb, mask_model=mask_model)
-        Fa0, Fa1, Fb0, Fb1 = patch_tokens_reg([pa["start_plate"], pa["end_plate"], pb["start_plate"], pb["end_plate"]])
+        Fa0, Fa1, Fb0, Fb1 = patch_tokens_reg_layers(
+            [pa["start_plate"], pa["end_plate"], pb["start_plate"], pb["end_plate"]], layers=OBJ_LAYERS
+        )
 
     # Valid cells: both end plates uncovered by the robot (strict >= 0.72 so arm halos never leak!)
     va = cv2.resize(pa["valid_end"].astype(np.float32), (G, G), interpolation=cv2.INTER_AREA) >= 0.72
@@ -190,11 +202,26 @@ def compare_objects(fa, fb, res, mask_model=None, ra=None, rb=None, plates_token
         return []
 
     # Discount any initial setup difference already present at t=0.
-    # rad=2 on the 32x32 grid equals the exact +-6.25% physical shift tolerance of rad=1 on 16x16,
-    # keeping 4x sharper small-object resolution without alarming on 4-5% in-place cup/cube shifts.
+    # rad=2 on the 32x32 grid equals the exact +-6.25% physical shift tolerance of rad=1 on 16x16.
     d_start = _pair_diff_32(pa["start_plate"], pb["start_plate"], Fa0, Fb0, rad=2)
     d_end = _pair_diff_32(pa["end_plate"], pb["end_plate"], Fa1, Fb1, rad=2)
     d_em = np.clip(d_end - d_start, 0.0, None) * valid.astype(np.float32)
+
+    # AnomalyDINO-style multi-ref patch memory bank (--also good2 good3): keep only what differs from ALL good runs
+    g_bank = list(extra_goods_tokens or [])
+    if extra_goods:
+        g_plates = [_sharp_plates(gf, rob=gr, mask_model=mask_model) for gf, gr in extra_goods if gf is not None and len(gf) >= 4]
+        if g_plates:
+            g_imgs = [im for gp in g_plates for im in (gp["start_plate"], gp["end_plate"])]
+            g_toks = patch_tokens_reg_layers(g_imgs, layers=OBJ_LAYERS)
+            for idx_g, gp in enumerate(g_plates):
+                g_bank.append((gp, g_toks[2 * idx_g], g_toks[2 * idx_g + 1]))
+    for gp, Fg0, Fg1 in g_bank:
+        vg = cv2.resize(gp["valid_end"].astype(np.float32), (G, G), interpolation=cv2.INTER_AREA) >= 0.72
+        ds_g = _pair_diff_32(gp["start_plate"], pb["start_plate"], Fg0, Fb0, rad=2)
+        de_g = _pair_diff_32(gp["end_plate"], pb["end_plate"], Fg1, Fb1, rad=2)
+        d_g = np.clip(de_g - ds_g, 0.0, None)
+        d_em = np.where(vg & vb, np.minimum(d_em, d_g), d_em)
 
     # Suppress faint residuals along the robot's end parking edges or arm/cable sweep trails in the end window
     if ra is not None and rb is not None:
