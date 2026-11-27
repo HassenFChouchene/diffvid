@@ -112,17 +112,18 @@ def test_start_scene_warning_triggers_on_different_layouts_and_renders_banner(tm
     base_p = rng.standard_normal((20, 256, 32)).astype(np.float32)
     base_p /= np.linalg.norm(base_p, axis=-1, keepdims=True)
 
-    # Same start scene -> no warning
+    # Same start scene (and tiny 2x2 noise) -> no warning
     res_same = compare((base_g, base_p), (base_g, base_p), fps=10, spatial=False)
     assert res_same["start_scene_warning"] is None
-    assert start_scene_score(base_p[0], base_p[0]) < 0.05
+    sm, sg = start_scene_score(base_p[0], base_p[0], base_g[0], base_g[0])
+    assert sm < 0.05 and sg < 0.05
 
-    # Different start scene (16 cells inverted at t=0) -> warning banner rendered in HTML
+    # Different start scene (major layout change across half the scene) -> warning banner rendered in HTML
     pb = base_p.copy()
-    for r in range(4, 8):
-        for c in range(4, 8):
-            pb[:, r * 16 + c] = -base_p[:, r * 16 + c]
-    res_diff = compare((base_g, base_p), (base_g, pb), fps=10, spatial=False)
+    gb = base_g.copy()
+    pb[:, :128] = -base_p[:, :128]
+    gb[0] = -base_g[0]
+    res_diff = compare((base_g, base_p), (gb, pb), fps=10, spatial=False)
     assert res_diff["start_scene_warning"] is not None
     assert "Start scenes differ" in res_diff["start_scene_warning"]
 

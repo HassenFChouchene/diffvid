@@ -617,18 +617,27 @@ def _build_peaks(items, M_new, fps, S):
     return peaks
 
 
-def start_scene_score(first_a, first_b, rad=1):
-    """How much the initial frames of A and B differ (top-8 cells mean of 3x3-tolerant cosine distance).
+START_SCENE_MEAN_THR = 0.28    # mean 3x3-tolerant frame-0 patch distance (same-scene max across 74 pairs: 0.210)
+START_SCENE_GLOBAL_THR = 0.35  # global frame-0 DINOv2 cosine distance (same-scene max across 74 pairs: 0.315)
 
-    Values >= SPATIAL_SETUP_THR (0.50) indicate that the two runs do not share the same starting scene/layout.
+
+def start_scene_score(first_a, first_b, first_ga=None, first_gb=None, rad=1):
+    """How much the initial frames of A and B differ across the whole scene.
+
+    Returns `(mean_patch_dist, global_dist)`. Using whole-frame mean patch distance (>= 0.28) and global
+    DINOv2 distance (>= 0.35) avoids false alarms from minor arm/lighting shifts on same-scene pairs
+    (0/74 flagged across fixed-camera benchmarks) while warning on different backgrounds or major layout changes.
     """
+    g_dist = 0.0
+    if first_ga is not None and first_gb is not None:
+        g_dist = float(1.0 - np.dot(np.asarray(first_ga, np.float32), np.asarray(first_gb, np.float32)))
     if first_a is None or first_b is None or first_a.ndim != 2 or first_a.shape[0] != 256 or first_b.shape != first_a.shape:
-        return 0.0
+        return 0.0, g_dist
     G = 16
     xa = first_a.reshape(1, G, G, -1).astype(np.float32)
     xb = first_b.reshape(1, G, G, -1).astype(np.float32)
     dm = np.maximum(_tol_min_cos(xa, xb, rad=rad), _tol_min_cos(xb, xa, rad=rad))[0]
-    return float(np.sort(dm.ravel())[-8:].mean())
+    return float(dm.mean()), g_dist
 
 
 def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
@@ -643,11 +652,12 @@ def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
     ga, pa = _fp(fa)
     gb, pb = _fp(fb)
     ends = dict(first_a=pa[0], first_b=pb[0], last_a=pa[-1], last_b=pb[-1])  # patch tokens for start/end checks
-    start_diff = start_scene_score(pa[0], pb[0])
+    start_mean, start_glob = start_scene_score(pa[0], pb[0], ga[0], gb[0])
+    start_diff = max(start_mean, start_glob)
     start_warn = (
-        f"Start scenes differ (score {start_diff:.2f} >= {SPATIAL_SETUP_THR:.2f}) — "
+        f"Start scenes differ (frame-0 patch mean {start_mean:.2f}, global {start_glob:.2f}) — "
         "runs appear to have different starting layouts; rollout-diff works best on same-scene pairs."
-    ) if start_diff >= SPATIAL_SETUP_THR else None
+    ) if (start_mean >= START_SCENE_MEAN_THR or start_glob >= START_SCENE_GLOBAL_THR) else None
     if fp == "residual":
         ga, gb = residual_fp(pa, pb)
     alike = ALIKE[fp] if alike is None else alike
