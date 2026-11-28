@@ -92,6 +92,10 @@ rollout-diff "data/my_dataset#0" "data/my_dataset#12" --cam top --world-diff --o
 
 # timing + spatial diff only (faster, no robot cut-out)
 rollout-diff good.mp4 new.mp4 --out report.html --json diff.json
+
+# batch checkpoint dashboard: compare a reference or whole folder/dataset at once
+rollout-diff batch good.mp4 eval_runs/ --world-diff --out dashboard/
+rollout-diff batch ckpt10k/ ckpt20k/ --episodes 0-19 --out dashboard/ --markdown pr_summary.md
 ```
 
 If the two runs start from different layouts (frame 0 differs), rollout-diff automatically prints a **`Start scenes differ`** warning and adds a banner to the HTML report so layout differences are never mistaken for execution bugs.
@@ -213,6 +217,7 @@ A person's timing varies by about ±0.15 s per second of task, and some good run
 | `--min SECONDS` | hide timing items shorter than this (default 1 s) |
 | `--object NAME --target NAME` | name the object and where it should end (Grounding DINO) |
 | `calibrate … --out floor.json`, then `--floor floor.json` | learn how long every step normally takes from good runs; then a PASS / FAIL verdict and exit code for automatic tests |
+| `batch A B --out dir/ [--episodes 0-9 --markdown pr.md]` | compare a whole folder or LeRobot dataset at once and write an interactive checkpoint `index.html` dashboard + PR-ready Markdown table + `summary.json` |
 | `--out report.html`, `--json diff.json` | HTML report, machine-readable items |
 
 By default rollout-diff only **lists differences**. A PASS / FAIL verdict and exit code come with `--floor`, `--object` or `--check`.
@@ -232,6 +237,7 @@ By default rollout-diff only **lists differences**. A PASS / FAIL verdict and ex
 - [x] World diff: robot cut-out, start / end pictures, one-to-one pairing, following objects that leave their spot (0.2)
 - [x] Multi-spot onset-split `END DIFF`, 32 × 32 `OBJECT DIFF` channel, LeRobot joint-state `ARM DIFF`, false-item cuts & blind same-scene benchmark (0.2.1)
 - [x] One-command Hugging Face Hub LeRobot support (v2.x & v3.0), automatic start-scene warning, PyPI / CI / Colab notebook & Gradio Space app (0.3.0)
+- [x] Batch checkpoint dashboard (`rollout-diff batch` → `index.html`, PR-ready `summary.md`, `summary.json`) and LocoTrack-S Apache-2.0 object tracking (`--track`)
 - [ ] Trained A-vs-B comparison head on same-scene pairs (only if it beats the hand-set bars blind)
 - [ ] Faster robot cut-out (one pass for all frames)
 
@@ -244,6 +250,7 @@ rollout_diff/          the package
   object_diff.py       32 × 32 robot-free start/end object-level diff (OBJECT DIFF) and channel merge
   arm_diff.py          arm path diff (ARM DIFF: LeRobot joint states, multi-ref stuck-arm check, or opt-in visual fallback)
   point_diff.py        LocoTrack-S (Apache-2.0) object trajectory tracking and HTML motion-arrow overlay (--track)
+  batch.py             batch checkpoint comparison, interactive index.html dashboard, and PR Markdown summary
   _locotrack/          vendored Apache-2.0 PyTorch LocoTrack model (Cho et al., ECCV 2024)
   world/               the world diff: models, plates (robot cut-out, start / end pictures),
                        changes, match (one-to-one pairing), compare, track (SAM 2.1, report items)
@@ -252,7 +259,7 @@ rollout_diff/          the package
   report.py, cli.py    HTML report, command line
 space/                 Gradio web app ready for Hugging Face Spaces (pre-computed examples + 30 s upload cap)
 examples/              rollout_diff_colab.ipynb (Open in Colab) and make_demo_gif.py
-tests/                 python -m pytest tests  (49 fast CPU tests; no GPU or model download needed)
+tests/                 python -m pytest tests  (53 fast CPU tests; no GPU or model download needed)
 examples/              make_demo_gif.py: the animations in this README (--world-diff for the world diff)
 experiments/           the scripts behind the timing results
 docs/PLAN.md           development log of the timing diff

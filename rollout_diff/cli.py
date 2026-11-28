@@ -7,6 +7,7 @@
 
     rollout-diff calibrate REF GOOD1 GOOD2 GOOD3 ... --out floor.json [--cam top --fp residual]
     rollout-diff REF NEW --floor floor.json --out report.html [--end-check]
+    rollout-diff batch REF_OR_DIR_A DIR_OR_DS_B --out dashboard_dir/ [--episodes 0-9 --world-diff]
 
 --model / --change-model / --mask-model load trained models from a separate package (not part of this repository).
 
@@ -97,10 +98,90 @@ def main_calibrate(argv):
     return 0
 
 
+def main_batch(argv):
+    from .batch import resolve_batch_pairs, run_batch
+
+    ap = argparse.ArgumentParser(
+        prog="rollout-diff batch",
+        description="Compare many video pairs at once and write a checkpoint HTML dashboard + Markdown/JSON summary.",
+    )
+    ap.add_argument("a", help="reference video/episode, folder of videos, or LeRobot dataset (local or HF Hub)")
+    ap.add_argument("b", help="folder of videos or LeRobot dataset to compare against A")
+    _common(ap)
+    ap.add_argument("--episodes", help="episode indices/ranges, e.g. '0-9' or '0,2,5-8'")
+    ap.add_argument("--max", dest="max_pairs", type=int, help="maximum number of pairs to compare")
+    ap.add_argument("--out", required=True, help="output directory for index.html, per-episode HTMLs, summary.md/json")
+    ap.add_argument("--markdown", help="optional extra path to write the PR-ready Markdown summary table")
+    ap.add_argument("--json", help="optional extra path to write the batch JSON summary")
+    ap.add_argument("--alike", type=float, help="cost below which matched frames look alike")
+    ap.add_argument("--idle", type=float, help="still-frame threshold")
+    ap.add_argument("--no-spatial", action="store_true", help="disable patch-level spatial visual diff")
+    ap.add_argument("--spatial-thr", type=float, help="override spatial end-diff threshold")
+    ap.add_argument("--mid-thr", type=float, help="override mid-run spatial diff threshold")
+    ap.add_argument("--check", action="store_true", help="enable PASS/FAIL gating (exit code 1 if any episode fails)")
+    ap.add_argument("--world-diff", action="store_true", help="robot-free world-change diff (SAM 2.1 + DINOv2-reg)")
+    ap.add_argument("--mask-model", help="trained robot cut-out model (separate package)")
+    ap.add_argument("--change-model", help="with --world-diff: trained start-vs-end change map (separate package)")
+    ap.add_argument("--match-model", help="with --world-diff: trained outcome matcher (separate package)")
+    ap.add_argument("--channels", action="store_true", help="enable 32x32 OBJECT DIFF and joint-state ARM DIFF")
+    ap.add_argument("--arm-diff", action="store_true", help="enable experimental visual arm-mask ARM DIFF")
+    ap.add_argument("--track", action="store_true", help="track differing objects with LocoTrack-S (Apache-2.0)")
+    ap.add_argument("--no-channels", action="store_true", help="with --mask-model: disable OBJECT DIFF channel")
+    ap.add_argument("--also", nargs="*", default=[], help="more good reference runs to suppress normal variation")
+    ap.add_argument("--min", type=float, default=1.0, help="hide timing items shorter than this many seconds")
+    args = ap.parse_args(argv)
+
+    pairs = resolve_batch_pairs(args.a, args.b, episodes=args.episodes, max_pairs=args.max_pairs)
+    if not pairs:
+        raise SystemExit(f"No video pairs found for A='{args.a}' and B='{args.b}'.")
+
+    robot = _spot().mask_model(args.mask_model) if args.mask_model else None
+    cm = _spot().change_model(args.change_model) if (args.world_diff and args.change_model) else None
+    mtm = _spot().match_model(args.match_model) if (args.world_diff and args.match_model) else None
+    use_channels = bool((args.mask_model or args.channels or args.arm_diff or args.track)
+                        and not args.no_channels and not args.no_spatial and not args.world_diff)
+    notes = []
+    if args.world_diff and not args.no_spatial:
+        notes.append("world-diff (SAM 2.1 + DINOv2-reg)")
+    elif use_channels:
+        notes.append("OBJECT DIFF (32x32 plates) + REST DIFF + TIMING")
+    if args.track and use_channels:
+        notes.append("LocoTrack-S tracking")
+    if args.also:
+        notes.append(f"{1 + len(args.also)} good runs")
+    note = " · ".join(notes)
+
+    print(f"rollout-diff batch: {len(pairs)} pairs  A={args.a}  B={args.b}", flush=True)
+    out = run_batch(
+        pairs, args.out, name_a=args.a, name_b=args.b, fps=args.fps, cam=args.cam, fp=args.fp,
+        alike=args.alike, idle=args.idle, spatial=not args.no_spatial, spatial_thr=args.spatial_thr,
+        mid_thr=args.mid_thr, world_diff_mode=bool(args.world_diff), channels=use_channels,
+        arm_diff=bool(args.arm_diff), track=bool(args.track), robot=robot, change_model=cm,
+        match_model=mtm, also=args.also, min_s=args.min, gated=bool(args.check), note=note,
+        log=lambda m: print(m, flush=True),
+    )
+    if args.markdown:
+        Path(args.markdown).write_text(out["markdown"], encoding="utf-8")
+        print(f"wrote {args.markdown}")
+    if args.json:
+        Path(args.json).write_text((Path(args.out) / "summary.json").read_text(encoding="utf-8"), encoding="utf-8")
+        print(f"wrote {args.json}")
+    st = out["stats"]
+    print(f"Batch complete: {st['n_clean']}/{st['n_ok']} clean ({st['pass_rate_pct']:.1f}%), "
+          f"median active {st['median_active_a']:.1f} s -> {st['median_active_b']:.1f} s ({st['median_active_delta_s']:+.1f} s)")
+    print(f"Dashboard: {Path(args.out) / 'index.html'}")
+    if args.check:
+        failed = any(r["status"] in ("FAIL", "ERROR") for r in out["records"])
+        return 1 if failed else 0
+    return 0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "calibrate":
         return main_calibrate(argv[1:])
+    if argv and argv[0] == "batch":
+        return main_batch(argv[1:])
     ap = argparse.ArgumentParser(prog="rollout-diff", description="Compare two videos of the same robot job.")
     ap.add_argument("a", help="reference run: video file or LeRobot folder#episode")
     ap.add_argument("b", help="run to check")
