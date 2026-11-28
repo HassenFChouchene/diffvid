@@ -26,7 +26,7 @@ from .world.track import _region_onset
 OBJ_LAYERS = (9, 11)      # Dinomaly-style upper-middle + final DINOv2-reg blocks (1 forward pass)
 OBJ_SEED_THR = 0.39       # 32x32 multi-layer DINOv2-reg peak threshold (after setup subtraction)
 OBJ_SM_THR = 0.31         # 3x3 smoothed peak threshold (rejects 1-4 cell arm-halo specks)
-OBJ_GROW_THR = 0.27       # connected component grow threshold on 32x32 grid
+OBJ_GROW_THR = 0.29       # connected component grow threshold on 32x32 grid
 OBJ_MIN_CELLS = 6         # minimum 32x32 cells (~0.6% of frame); allows 3-5 cells if peak >= 0.62
 OBJ_SMALL_PEAK = 0.62
 OBJ_MOVE_SIM_THR = 0.52   # cosine similarity between a vanished-in-B and appeared-in-B object -> MOVED
@@ -205,9 +205,14 @@ def compare_objects(fa, fb, res, mask_model=None, ra=None, rb=None, plates_token
     # rad=2 on the 32x32 grid equals the exact +-6.25% physical shift tolerance of rad=1 on 16x16.
     d_start = _pair_diff_32(pa["start_plate"], pb["start_plate"], Fa0, Fb0, rad=2)
     d_end = _pair_diff_32(pa["end_plate"], pb["end_plate"], Fa1, Fb1, rad=2)
-    d_em = np.clip(d_end - d_start, 0.0, None) * valid.astype(np.float32)
 
-    # AnomalyDINO-style multi-ref patch memory bank (--also good2 good3): keep only what differs from ALL good runs
+    # Also compute per-run self-change maps so we know WHY each spot differs (appeared vs vanished vs stayed put!)
+    self_a = _pair_diff_32(pa["start_plate"], pa["end_plate"], Fa0, Fa1, rad=0)
+    self_b = _pair_diff_32(pb["start_plate"], pb["end_plate"], Fb0, Fb1, rad=0)
+
+    # AnomalyDINO-style multi-ref patch memory bank (--also good2 good3):
+    # Separate min_g(d_end) and min_g(d_start) so randomized start placements don't cancel out unmoved objects!
+    # Where all good runs consistently end alike (g_end_sp < 0.25) AND cleared/varied at start, keep min_g(d_end).
     g_bank = list(extra_goods_tokens or [])
     if extra_goods:
         g_plates = [_sharp_plates(gf, rob=gr, mask_model=mask_model) for gf, gr in extra_goods if gf is not None and len(gf) >= 4]
@@ -216,34 +221,49 @@ def compare_objects(fa, fb, res, mask_model=None, ra=None, rb=None, plates_token
             g_toks = patch_tokens_reg_layers(g_imgs, layers=OBJ_LAYERS)
             for idx_g, gp in enumerate(g_plates):
                 g_bank.append((gp, g_toks[2 * idx_g], g_toks[2 * idx_g + 1]))
-    for gp, Fg0, Fg1 in g_bank:
-        vg = cv2.resize(gp["valid_end"].astype(np.float32), (G, G), interpolation=cv2.INTER_AREA) >= 0.72
-        ds_g = _pair_diff_32(gp["start_plate"], pb["start_plate"], Fg0, Fb0, rad=2)
-        de_g = _pair_diff_32(gp["end_plate"], pb["end_plate"], Fg1, Fb1, rad=2)
-        d_g = np.clip(de_g - ds_g, 0.0, None)
-        d_em = np.where(vg & vb, np.minimum(d_em, d_g), d_em)
 
-    # Suppress faint residuals along the robot's end parking edges or arm/cable sweep trails in the end window
+    if g_bank:
+        all_refs = [(pa, va, Fa0, Fa1, self_a)]
+        min_de = d_end.copy()
+        min_ds = d_start.copy()
+        max_sg = self_a.copy()
+        for gp, Fg0, Fg1 in g_bank:
+            vg = cv2.resize(gp["valid_end"].astype(np.float32), (G, G), interpolation=cv2.INTER_AREA) >= 0.72
+            ds_g = _pair_diff_32(gp["start_plate"], pb["start_plate"], Fg0, Fb0, rad=2)
+            de_g = _pair_diff_32(gp["end_plate"], pb["end_plate"], Fg1, Fb1, rad=2)
+            sg = _pair_diff_32(gp["start_plate"], gp["end_plate"], Fg0, Fg1, rad=0)
+            ok_g = vg & vb
+            min_de = np.where(ok_g, np.minimum(min_de, de_g), min_de)
+            min_ds = np.where(ok_g, np.minimum(min_ds, ds_g), min_ds)
+            max_sg = np.where(vg, np.maximum(max_sg, sg), max_sg)
+            all_refs.append((gp, vg, Fg0, Fg1, sg))
+        g_end_sp = np.zeros((G, G), dtype=np.float32)
+        g_st_sp = np.zeros((G, G), dtype=np.float32)
+        for i in range(len(all_refs)):
+            for j in range(i + 1, len(all_refs)):
+                pi, vi, Fi0, Fi1, _ = all_refs[i]
+                pj, vj, Fj0, Fj1, _ = all_refs[j]
+                vij = vi & vj
+                de_ij = _pair_diff_32(pi["end_plate"], pj["end_plate"], Fi1, Fj1, rad=2)
+                ds_ij = _pair_diff_32(pi["start_plate"], pj["start_plate"], Fi0, Fj0, rad=2)
+                g_end_sp = np.where(vij, np.maximum(g_end_sp, de_ij), g_end_sp)
+                g_st_sp = np.where(vij, np.maximum(g_st_sp, ds_ij), g_st_sp)
+        cleared_zone = (g_end_sp < 0.25) & ((g_st_sp >= 0.30) | (max_sg >= 0.35))
+        d_em = np.where(cleared_zone, min_de, np.clip(min_de - min_ds, 0.0, None)) * valid.astype(np.float32)
+    else:
+        d_em = np.clip(d_end - d_start, 0.0, None) * valid.astype(np.float32)
+
+    # Suppress faint residuals right along the robot's parked end edges (keeps real objects the arm hovered over!)
     if ra is not None and rb is not None:
         rc_a = cv2.resize(ra[-min(len(ra), 8):].mean(0), (G, G), interpolation=cv2.INTER_LINEAR)
         rc_b = cv2.resize(rb[-min(len(rb), 8):].mean(0), (G, G), interpolation=cv2.INTER_LINEAR)
         near_arm = np.maximum(rc_a, rc_b) > 0.12
         d_em = np.where(near_arm & (d_em < 0.52), d_em * 0.4, d_em)
-        na, nb = len(ra), len(rb)
-        rc_w = np.maximum(
-            cv2.resize(ra[int(0.72 * max(0, na - 1)):].max(0), (G, G), interpolation=cv2.INTER_LINEAR),
-            cv2.resize(rb[int(0.72 * max(0, nb - 1)):].max(0), (G, G), interpolation=cv2.INTER_LINEAR),
-        )
-        d_em = np.where((rc_w > 0.25) & (d_em < 0.70), d_em * 0.5, d_em)
 
     sm, _ = _box3_smooth(d_em, valid)
     # 3x3 morphological closing bridges 1-cell interior gaps (e.g. transparent glass rims) without expanding outer edges
     grow = cv2.morphologyEx((d_em >= OBJ_GROW_THR).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     n_cc, lab = cv2.connectedComponents(grow, connectivity=8)
-
-    # Also compute per-run self-change maps so we know WHY each spot differs (appeared vs vanished vs stayed put!)
-    self_a = _pair_diff_32(pa["start_plate"], pa["end_plate"], Fa0, Fa1, rad=0)
-    self_b = _pair_diff_32(pb["start_plate"], pb["end_plate"], Fb0, Fb1, rad=0)
 
     blobs = []
     for ci in range(1, n_cc):
@@ -378,7 +398,7 @@ def merge_channel_items(spatial_items, obj_items=None, arm_items=None, fps=10):
         out = [it for i, it in enumerate(out) if i not in drop_idx] + merged_objs
     if arm_items:
         for arm in arm_items:
-            if arm.get("info"):
+            if arm.get("info") or arm.get("stuck_end"):
                 out.append(dict(arm))
                 continue
             ab0, ab1 = arm["b"][0] / fps, arm["b"][1] / fps

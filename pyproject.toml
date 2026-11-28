@@ -24,6 +24,7 @@ dependencies = ["numpy", "opencv-python", "torch", "pandas", "pyarrow", "hugging
 
 [project.optional-dependencies]
 objects = ["transformers>=4.40"]                  # --object: Grounding DINO tiny (Apache-2.0)
+track = ["einops"]                                # --track: LocoTrack-S point tracking (Apache-2.0)
 world = ["transformers>=4.51", "scipy"]           # --world-diff: SAM 2.1 + Grounding DINO + Hungarian (Apache-2.0)
 
 [project.urls]
@@ -36,4 +37,4 @@ Issues = "https://github.com/HassenFChouchene/diffvid/issues"
 rollout-diff = "rollout_diff.cli:main"
 
 [tool.setuptools]
-packages = ["rollout_diff", "rollout_diff.world"]
+packages = ["rollout_diff", "rollout_diff.world", "rollout_diff._locotrack"]

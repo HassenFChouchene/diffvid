@@ -165,3 +165,62 @@ def test_multilayer_and_multiref_memory_bank_suppresses_normal_variation():
                                 extra_goods_tokens=[(pl, Fg0, Fg1)])
     assert len(multi_ref) == 1
     assert multi_ref[0]["box"][0] >= 0.5 and multi_ref[0]["box"][1] >= 0.5
+
+
+def test_multiref_does_not_cancel_unmoved_object_with_shifted_start():
+    """When good runs start with objects at shifted spots and ALWAYS clear the table, an unmoved object in B is kept."""
+    rng = np.random.default_rng(23)
+    bg_vec = rng.standard_normal(16).astype(np.float32)
+    bg_vec /= np.linalg.norm(bg_vec)
+    bg = np.broadcast_to(bg_vec, (2, 32, 32, 16)).copy()
+    plate_vec = -bg_vec
+
+    # Good ref A starts with a plate at [6:12, 6:12] and clears it by end
+    Fa0, Fa1 = bg.copy(), bg.copy()
+    Fa0[:, 6:12, 6:12] = plate_vec
+    # Good ref G2 starts with a plate at [14:20, 14:20] (same spot as B!) and ALSO clears it by end
+    Fg0, Fg1 = bg.copy(), bg.copy()
+    Fg0[:, 14:20, 14:20] = plate_vec
+    # Run B starts with a plate at [14:20, 14:20] and FAILS to clear it (still sitting there at end!)
+    Fb0 = Fg0.copy()
+    Fb1 = Fg0.copy()
+
+    dummy_im = np.zeros((64, 64, 3), np.uint8)
+    valid = np.ones((64, 64), bool)
+    pl = dict(start_plate=dummy_im, end_plate=dummy_im, valid_start=valid, valid_end=valid, valid_world=valid)
+    res = dict(fps=10, path=[(i, i) for i in range(20)], trim_a=(0, 20), trim_b=(0, 20))
+
+    # 1-ref (A only) gets cancelled by d_start at [14:20, 14:20] because A didn't have a plate there at t=0
+    assert compare_objects(None, None, res, plates_tokens=(pl, pl, Fa0, Fa1, Fb0, Fb1)) == []
+    # Multi-ref (A + G2) sees both good runs cleared the table -> catches B's unmoved plate cleanly!
+    multi = compare_objects(None, None, res, plates_tokens=(pl, pl, Fa0, Fa1, Fb0, Fb1),
+                            extra_goods_tokens=[(pl, Fg0, Fg1)])
+    assert len(multi) == 1
+    assert 0.35 <= multi[0]["box"][0] <= 0.50 and 0.35 <= multi[0]["box"][1] <= 0.50
+
+
+def test_multiref_stuck_arm_fires_only_when_all_good_runs_return_home():
+    """Multi-ref stuck-arm check catches B stuck over the workspace when A + G2 both park at home, and skips varying tasks."""
+    n = 30
+    path = [(i, i) for i in range(n)]
+    res = dict(fps=10, path=path, trim_a=(0, n), trim_b=(0, n))
+    fa = np.zeros((n, 64, 64, 3), np.uint8)
+
+    # Good runs A and G2 start at [0:4, 6:10], reach out mid-run, and BOTH return cleanly to [0:4, 6:10] at end
+    ra = np.zeros((n, 16, 16), np.float32)
+    ra[:, 0:4, 6:10] = 1.0
+    ra[8:20, 4:10, 6:10] = 1.0
+    rg = ra.copy()
+    # Bad run B stays stuck stretched out at [6:12, 8:14] through the end
+    rb_stuck = np.zeros((n, 16, 16), np.float32)
+    rb_stuck[:8, 0:4, 6:10] = 1.0
+    rb_stuck[8:, 6:12, 8:14] = 1.0
+
+    # Even with joints_only=True and has_end_diff=True, multi-ref consensus catches the stuck arm!
+    stuck = compare_arms(fa, fa, res, ra=ra, rb=rb_stuck, has_end_diff=True, joints_only=True, extra_ra=[rg])
+    assert len(stuck) == 1 and stuck[0]["kind"] == "ARM DIFF" and stuck[0].get("stuck_end") is True
+    # Good run B returning home -> quiet!
+    assert compare_arms(fa, fa, res, ra=ra, rb=rg, has_end_diff=False, joints_only=True, extra_ra=[rg]) == []
+    # When good runs disagree on end pose (G2 ends elsewhere), auto-skip -> 0 false alarms!
+    rg_var = rb_stuck.copy()
+    assert compare_arms(fa, fa, res, ra=ra, rb=rb_stuck, has_end_diff=False, joints_only=True, extra_ra=[rg_var]) == []

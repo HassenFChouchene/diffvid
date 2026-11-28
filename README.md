@@ -205,8 +205,9 @@ A person's timing varies by about ±0.15 s per second of task, and some good run
 | :--- | :--- |
 | `--world-diff` | compare what each run changed in the world (needs `pip install -e ".[world]"`) |
 | `--channels` | enable 32 × 32 robot-free `OBJECT DIFF` and LeRobot joint-state `ARM DIFF` (automatic with `--mask-model`; disable with `--no-channels`) |
+| `--track` | enrich `OBJECT DIFF` items with **LocoTrack-S** (Apache-2.0, 33 MB) point trajectories & HTML motion arrows (`pip install "rollout-diff[track]"`) |
 | `--arm-diff` | opt into experimental video-only visual `ARM DIFF` (for arm-only tasks without joint data) |
-| `--also GOOD …` | more good runs: normal variation between good runs is not reported (works with `--world-diff`, `--channels`, and `--mask-model`) |
+| `--also GOOD …` | more good runs: suppresses normal variation, prevents start-shift cancellation on cleared tables, and enables safe stuck-arm home-pose consensus (`--world-diff`, `--channels`, `--mask-model`) |
 | `--cam NAME` | camera of a LeRobot dataset (`side`, `top`, …) |
 | `--fp global\|residual` | timing fingerprint; `residual` when the robot is small in the picture |
 | `--min SECONDS` | hide timing items shorter than this (default 1 s) |
@@ -241,7 +242,9 @@ rollout_diff/          the package
   core.py              reading runs, fingerprints, dynamic time warping, onset-split spatial diff, start-scene check, calibration
   hub.py               local and Hugging Face Hub LeRobot episode loader (v2.x and v3.0, selective download)
   object_diff.py       32 × 32 robot-free start/end object-level diff (OBJECT DIFF) and channel merge
-  arm_diff.py          arm path diff (ARM DIFF: LeRobot joint states, or opt-in visual arm-mask fallback)
+  arm_diff.py          arm path diff (ARM DIFF: LeRobot joint states, multi-ref stuck-arm check, or opt-in visual fallback)
+  point_diff.py        LocoTrack-S (Apache-2.0) object trajectory tracking and HTML motion-arrow overlay (--track)
+  _locotrack/          vendored Apache-2.0 PyTorch LocoTrack model (Cho et al., ECCV 2024)
   world/               the world diff: models, plates (robot cut-out, start / end pictures),
                        changes, match (one-to-one pairing), compare, track (SAM 2.1, report items)
   world_diff.py        the world diff's public functions in one import
@@ -249,7 +252,7 @@ rollout_diff/          the package
   report.py, cli.py    HTML report, command line
 space/                 Gradio web app ready for Hugging Face Spaces (pre-computed examples + 30 s upload cap)
 examples/              rollout_diff_colab.ipynb (Open in Colab) and make_demo_gif.py
-tests/                 python -m pytest tests  (44 fast CPU tests; no GPU or model download needed)
+tests/                 python -m pytest tests  (49 fast CPU tests; no GPU or model download needed)
 examples/              make_demo_gif.py: the animations in this README (--world-diff for the world diff)
 experiments/           the scripts behind the timing results
 docs/PLAN.md           development log of the timing diff
@@ -265,6 +268,6 @@ The animations and results use public datasets on the Hugging Face Hub:
 [anuma/so101_tray_red](https://huggingface.co/datasets/anuma/so101_tray_red),
 ViFailback, MolmoAct and so101 datasets for the unseen tests. Check each dataset's licence before reusing its videos.
 
-Models: DINOv2, Grounding DINO tiny and SAM 2.1 small, all Apache-2.0.
+Models: DINOv2, Grounding DINO tiny, SAM 2.1 small, and LocoTrack-S, all Apache-2.0.
 
 **Licence:** this code is released under the [Apache License 2.0](LICENSE). Contributions are welcome; by sending one, you agree that it is licensed under the same terms.

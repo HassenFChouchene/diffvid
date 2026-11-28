@@ -160,6 +160,7 @@ def write_html(res, fa, fb, out, name_a, name_b, min_s=1.0, floor_items=None, fl
             jump=int(it["peak_step"]) if it["kind"] in ("MID-RUN DIFF", "MISSING OUTCOME", "EXTRA CHANGE", "WRONG PLACE", "OBJECT LOST", "SAME OUTCOME", "OBJECT DIFF", "ARM DIFF") else _steps(it, res["path"], sa, sb)[0],
             color=COLORS[it["kind"]],
             box=it.get("box"),
+            track=it.get("track"),
             info=bool(it.get("info", False)),
         ) for it in shown],
         spatial=dict(
@@ -303,7 +304,7 @@ let ovMode = SP ? "both" : "off";
 let viewMode = "sbs";
 let flickShowB = true, flickTimer = null;
 let curStep = 0, playTimer = null, speedMul = 1;
-let pinnedBox = null, pinnedColor = "#ff2d55", pinnedHideHeat = false;
+let pinnedBox = null, pinnedColor = "#ff2d55", pinnedHideHeat = false, pinnedTrack = null;
 
 const offCvs = document.createElement("canvas");
 offCvs.width = G; offCvs.height = G;
@@ -377,6 +378,26 @@ function drawOverlay(cvs, img, s, mode) {
     ctx.lineWidth = Math.max(2, Math.round(w / 130));
     ctx.strokeRect(x0 * w, y0 * h, (x1 - x0) * w, (y1 - y0) * h);
   }
+  if (pinnedTrack && pinnedTrack.length >= 2 && cvs === ob) {
+    ctx.save();
+    ctx.strokeStyle = "#facc15";
+    ctx.fillStyle = "#facc15";
+    ctx.lineWidth = Math.max(2.5, w / 110);
+    ctx.lineCap = "round"; ctx.lineJoin = "round";
+    ctx.beginPath();
+    pinnedTrack.forEach(([tx, ty], i) => { if (i === 0) ctx.moveTo(tx * w, ty * h); else ctx.lineTo(tx * w, ty * h); });
+    ctx.stroke();
+    const [sx, sy] = pinnedTrack[0], [ex, ey] = pinnedTrack[pinnedTrack.length - 1];
+    ctx.beginPath(); ctx.arc(sx * w, sy * h, Math.max(3.5, w / 80), 0, Math.PI * 2); ctx.fill();
+    const [px, py] = pinnedTrack[pinnedTrack.length - 2];
+    const ang = Math.atan2((ey - py) * h, (ex - px) * w), hl = Math.max(8, w / 34);
+    ctx.beginPath();
+    ctx.moveTo(ex * w, ey * h);
+    ctx.lineTo(ex * w - hl * Math.cos(ang - 0.45), ey * h - hl * Math.sin(ang - 0.45));
+    ctx.lineTo(ex * w - hl * Math.cos(ang + 0.45), ey * h - hl * Math.sin(ang + 0.45));
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
 }
 
 const ia = document.getElementById("ia"), ib = document.getElementById("ib");
@@ -386,7 +407,7 @@ ib.onload = () => drawOverlay(ob, ib, curStep, ovMode);
 
 function show(s, opts) {
   s = Math.max(0, Math.min(n - 1, s));
-  if (!opts || !opts.keepPin) { pinnedBox = null; pinnedHideHeat = false; }
+  if (!opts || !opts.keepPin) { pinnedBox = null; pinnedHideHeat = false; pinnedTrack = null; }
   curStep = s; pos.value = s;
   const [i, j] = D.path[s];
   const ta = ((i + D.sa) / D.fps).toFixed(1), tb = ((j + D.sb) / D.fps).toFixed(1);
@@ -476,11 +497,11 @@ D.items.forEach((it, idx) => {
     if ((it.kind === "SETUP DIFF" || it.kind === "END DIFF" || it.kind === "MISSING OUTCOME" ||
          it.kind === "EXTRA CHANGE" || it.kind === "WRONG PLACE" || it.kind === "OBJECT LOST" ||
          it.kind === "SAME OUTCOME" || it.kind === "OBJECT DIFF" || it.kind === "ARM DIFF") && it.box) {
-      pinnedBox = it.box; pinnedColor = it.color;
+      pinnedBox = it.box; pinnedColor = it.color; pinnedTrack = it.track || null;
       pinnedHideHeat = (it.kind === "SETUP DIFF" || it.kind === "SAME OUTCOME");
       show(it.kind === "SETUP DIFF" ? 0 : it.jump, { keepPin: true });
     } else {
-      pinnedBox = null; pinnedHideHeat = false;
+      pinnedBox = null; pinnedHideHeat = false; pinnedTrack = null;
       show(it.jump);
     }
   };

@@ -650,13 +650,13 @@ def start_scene_score(first_a, first_b, first_ga=None, first_gb=None, rad=1):
 
 def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
             spatial_thr=SPATIAL_END_THR, mid_thr=SPATIAL_MID_THR, robot=None,
-            channels=False, arm_diff=False, spec_a=None, spec_b=None, goods=None):
+            channels=False, arm_diff=False, track=False, spec_a=None, spec_b=None, goods=None):
     """Line up run B against run A (frames, or fingerprints from `fingerprints` to skip the model).
     Returns a dict with the path, labels, grouped items, trims, and (when full patches are available)
     spatial diff maps + SETUP DIFF / MID-RUN DIFF / END DIFF items. `robot`: a robot cut-out model (see
     `robot_cover`); the spatial diff then skips the cells the robot covers. When `channels=True`, also runs
     the OBJECT DIFF (32x32 robot-free plates) and LeRobot joint-state ARM DIFF (plus visual arm-mask
-    diff when `arm_diff=True`)."""
+    diff when `arm_diff=True`, and LocoTrack-S Apache-2.0 point-track enrichment when `track=True`)."""
     ga, pa = _fp(fa)
     gb, pb = _fp(fb)
     ends = dict(first_a=pa[0], first_b=pb[0], last_a=pa[-1], last_b=pb[-1])  # patch tokens for start/end checks
@@ -692,11 +692,15 @@ def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
             extra_g = [(gf, robot_cover(robot, gf) if robot is not None else None)
                        for gf in (goods or []) if isinstance(gf, np.ndarray)]
             obj_items = compare_objects(fa, fb, stub, mask_model=robot, ra=ra, rb=rb, extra_goods=extra_g)
+            if track and obj_items:
+                from .point_diff import enrich_object_diffs
+                obj_items = enrich_object_diffs(fa, fb, obj_items, stub, ra=ra, rb=rb)
             merged = merge_channel_items(sp["items"], obj_items=obj_items, fps=fps)
             has_end = any(it["kind"] in ("END DIFF", "OBJECT DIFF") for it in merged)
+            extra_ra = [gr for _, gr in extra_g if gr is not None]
             arm_items = compare_arms(fa, fb, stub, ra=ra, rb=rb, pa=pa, pb=pb, la=la, lb=lb,
                                      spec_a=spec_a, spec_b=spec_b, has_end_diff=has_end,
-                                     joints_only=not arm_diff)
+                                     joints_only=not arm_diff, extra_ra=extra_ra)
             merged = merge_channel_items(merged, arm_items=arm_items, fps=fps)
             merged.sort(key=lambda it: (0 if it["kind"] == "SETUP DIFF" else 1, it["step"]))
             sp["items"] = merged

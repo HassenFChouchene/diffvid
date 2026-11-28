@@ -143,6 +143,8 @@ def main(argv=None):
                          "(automatic with --mask-model)")
     ap.add_argument("--arm-diff", action="store_true",
                     help="also enable experimental visual arm-mask ARM DIFF on video-only runs (for arm-only tasks like buttons)")
+    ap.add_argument("--track", action="store_true",
+                    help="track differing objects with LocoTrack-S (Apache-2.0, 33 MB; adds motion arrows & trajectory details)")
     ap.add_argument("--no-channels", action="store_true",
                     help="with --mask-model: disable OBJECT DIFF channel (16x16 REST DIFF + TIMING only)")
     ap.add_argument("--match-model", help="with --world-diff: a trained Stage 3 world-outcome matcher (separate package)")
@@ -205,7 +207,7 @@ def main(argv=None):
         res["spatial"] = profile.check(prof, A, B, res)
         res["spatial_items"] = res["spatial"]["items"]
     else:
-        use_channels = bool((args.mask_model or args.channels or args.arm_diff) and not args.no_channels and not args.no_spatial)
+        use_channels = bool((args.mask_model or args.channels or args.arm_diff or args.track) and not args.no_channels and not args.no_spatial)
         if args.mask_model:
             kw["robot"] = _spot().mask_model(args.mask_model)
             model_note = [("4-channel diff (OBJECT + visual ARM + robot-masked REST + TIMING)" if args.arm_diff
@@ -215,7 +217,10 @@ def main(argv=None):
             model_note = ["OBJECT DIFF (32x32 plates) + REST DIFF + TIMING"]
         if use_channels:
             goods = [load_run(g, args.fps, args.cam) for g in args.also]
-            kw.update(channels=True, arm_diff=bool(args.arm_diff), spec_a=args.a, spec_b=args.b, goods=goods)
+            kw.update(channels=True, arm_diff=bool(args.arm_diff), track=bool(args.track),
+                      spec_a=args.a, spec_b=args.b, goods=goods)
+            if args.track:
+                model_note.append("LocoTrack-S point tracking (Apache-2.0)")
             if goods:
                 model_note.append(f"multi-ref object memory bank ({1 + len(goods)} good runs)")
         res = compare(fa, fb, fps=args.fps, fp=args.fp, alike=args.alike, idle=args.idle, **kw)
