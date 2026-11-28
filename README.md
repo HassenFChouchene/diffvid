@@ -70,6 +70,15 @@ $ rollout-diff good.mp4 failed.mp4 --world-diff --out report.html
 * **Normal variation is learned from good runs, not guessed.** Give it a few more good runs (`--also`): a change counts only if most good runs make it, and an extra change in B only if no good run makes it.
 * **Honest about its limits.** Moving or wrist cameras are detected and refused, and the numbers below include the setups where it does not work well yet.
 
+### Why not just ask a VLM or watch videos by hand?
+
+| | Manual watching | Cloud VLM / LLM | **rollout-diff** |
+| :--- | :---: | :---: | :---: |
+| **Synced exact timestamps & boxes** | slow & subjective | often hallucinates | **exact DTW step + bounding box** |
+| **Cost & privacy** | engineer hours | API cost, videos leave lab | **Free · 100% local & offline** |
+| **Consistency across 50 runs** | human fatigue | prompt-sensitive | **deterministic (Apache-2.0)** |
+| **Whole-checkpoint summary** | spreadsheet | manual prompting | **`rollout-diff batch` dashboard + PR table** |
+
 ## Quick start
 
 Needs Python 3.10+ and a CUDA GPU. Models are downloaded on the first run (DINOv2 via `torch.hub`, Grounding DINO and SAM 2.1 via Hugging Face).
@@ -93,9 +102,24 @@ rollout-diff "data/my_dataset#0" "data/my_dataset#12" --cam top --world-diff --o
 # timing + spatial diff only (faster, no robot cut-out)
 rollout-diff good.mp4 new.mp4 --out report.html --json diff.json
 
+# export a shareable side-by-side synced clip (.mp4 or .gif) for Slack / PRs / X
+rollout-diff good.mp4 new.mp4 --world-diff --video diff.mp4
+
 # batch checkpoint dashboard: compare a reference or whole folder/dataset at once
 rollout-diff batch good.mp4 eval_runs/ --world-diff --out dashboard/
 rollout-diff batch ckpt10k/ ckpt20k/ --episodes 0-19 --out dashboard/ --markdown pr_summary.md
+```
+
+**Or use the 3-line Python API:**
+
+```python
+import rollout_diff as rd
+
+d = rd.diff("good.mp4", "new.mp4", world_diff=True)
+print(d.badge, d.active_delta_s, d.items)
+d.save_html("report.html")    # interactive synced scrubber
+d.save_video("diff.gif")      # shareable .mp4 or .gif clip
+# d.log_wandb()               # optional 1-line Weights & Biases logging
 ```
 
 If the two runs start from different layouts (frame 0 differs), rollout-diff automatically prints a **`Start scenes differ`** warning and adds a banner to the HTML report so layout differences are never mistaken for execution bugs.
@@ -218,7 +242,7 @@ A person's timing varies by about ±0.15 s per second of task, and some good run
 | `--object NAME --target NAME` | name the object and where it should end (Grounding DINO) |
 | `calibrate … --out floor.json`, then `--floor floor.json` | learn how long every step normally takes from good runs; then a PASS / FAIL verdict and exit code for automatic tests |
 | `batch A B --out dir/ [--episodes 0-9 --markdown pr.md]` | compare a whole folder or LeRobot dataset at once and write an interactive checkpoint `index.html` dashboard + PR-ready Markdown table + `summary.json` |
-| `--out report.html`, `--json diff.json` | HTML report, machine-readable items |
+| `--out report.html`, `--video diff.mp4\|.gif`, `--json diff.json` | interactive HTML report, shareable synced side-by-side clip, machine-readable items |
 
 By default rollout-diff only **lists differences**. A PASS / FAIL verdict and exit code come with `--floor`, `--object` or `--check`.
 
@@ -251,6 +275,7 @@ rollout_diff/          the package
   arm_diff.py          arm path diff (ARM DIFF: LeRobot joint states, multi-ref stuck-arm check, or opt-in visual fallback)
   point_diff.py        LocoTrack-S (Apache-2.0) object trajectory tracking and HTML motion-arrow overlay (--track)
   batch.py             batch checkpoint comparison, interactive index.html dashboard, and PR Markdown summary
+  export.py            shareable synced side-by-side diff video (.mp4) and animated GIF (.gif) export
   _locotrack/          vendored Apache-2.0 PyTorch LocoTrack model (Cho et al., ECCV 2024)
   world/               the world diff: models, plates (robot cut-out, start / end pictures),
                        changes, match (one-to-one pairing), compare, track (SAM 2.1, report items)
@@ -259,7 +284,7 @@ rollout_diff/          the package
   report.py, cli.py    HTML report, command line
 space/                 Gradio web app ready for Hugging Face Spaces (pre-computed examples + 30 s upload cap)
 examples/              rollout_diff_colab.ipynb (Open in Colab) and make_demo_gif.py
-tests/                 python -m pytest tests  (53 fast CPU tests; no GPU or model download needed)
+tests/                 python -m pytest tests  (55 fast CPU tests; no GPU or model download needed)
 examples/              make_demo_gif.py: the animations in this README (--world-diff for the world diff)
 experiments/           the scripts behind the timing results
 docs/PLAN.md           development log of the timing diff
@@ -277,4 +302,18 @@ ViFailback, MolmoAct and so101 datasets for the unseen tests. Check each dataset
 
 Models: DINOv2, Grounding DINO tiny, SAM 2.1 small, and LocoTrack-S, all Apache-2.0.
 
-**Licence:** this code is released under the [Apache License 2.0](LICENSE). Contributions are welcome; by sending one, you agree that it is licensed under the same terms.
+## Citation
+
+If you use `rollout-diff` in your research or robot evaluation pipeline:
+
+```bibtex
+@software{chouchene2026rolloutdiff,
+  author  = {Chouchene, Hassen F.},
+  title   = {rollout-diff: A git diff for robot runs},
+  year    = {2026},
+  url     = {https://github.com/HassenFChouchene/diffvid},
+  license = {Apache-2.0}
+}
+```
+
+**Licence:** this code is released under the [Apache License 2.0](LICENSE). Contributions are welcome (see [CONTRIBUTING.md](CONTRIBUTING.md)); by sending one, you agree that it is licensed under the same terms.

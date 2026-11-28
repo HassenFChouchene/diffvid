@@ -231,6 +231,7 @@ def main(argv=None):
     ap.add_argument("--match-model", help="with --world-diff: a trained Stage 3 world-outcome matcher (separate package)")
     ap.add_argument("--min", type=float, default=1.0, help="hide items shorter than this many seconds")
     ap.add_argument("--out", help="write an HTML report here")
+    ap.add_argument("--video", help="write a shareable synced side-by-side diff video (.mp4) or animated GIF (.gif)")
     ap.add_argument("--json", help="write the items as JSON here")
     args = ap.parse_args(argv)
 
@@ -333,6 +334,11 @@ def main(argv=None):
     if args.out:
         write_html(res, fa, fb, args.out, args.a, args.b, args.min, floor_items, note, obj_items, gated=gated)
         print(f"wrote {args.out}")
+    if args.video:
+        from .export import write_video
+        write_video(res, fa, fb, args.video, args.a, args.b, min_s=args.min,
+                    floor_items=floor_items, obj_items=obj_items, gated=gated)
+        print(f"wrote {args.video}")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
             json.dump(dict(a=args.a, b=args.b, summary=badge, verdict=verdict if gated else None,
