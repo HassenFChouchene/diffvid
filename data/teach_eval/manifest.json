@@ -1,0 +1,761 @@
+{
+ "note": "End-state faults labelled by eye from the last frame of each run BEFORE running teach/check on dish, veg, groceries and table. Boxes are [x0,y0,x1,y1] in 0-1 image units, approximate. kind: left = thing left or dropped outside where good runs put things; wrong = thing in the wrong place/zone; short = something missing from where good runs put it; pose = right place, wrong pose. 'clear': false = the end frame does not show the fault clearly. spin was the dev task (results seen before labelling). veg and groceries: the per-object WRONG ZONE check was designed after seeing their first results (dev for that check).",
+ "tasks": {
+  "spin": {
+   "dev": true,
+   "teach": [
+    "data/spin/mp4_clean/ok_00.mp4",
+    "data/spin/mp4_clean/ok_01.mp4",
+    "data/spin/mp4_clean/ok_02.mp4",
+    "data/spin/mp4_clean/ok_03.mp4",
+    "data/spin/mp4_clean/ok_04.mp4"
+   ],
+   "quiet": [
+    "data/spin/mp4_clean/ok_05.mp4",
+    "data/spin/mp4_clean/ok_06.mp4"
+   ],
+   "fail": {
+    "data/spin/mp4_clean/fail_00.mp4": [
+     {
+      "kind": "left",
+      "box": [
+       0.42,
+       0.68,
+       0.6,
+       0.85
+      ]
+     },
+     {
+      "kind": "short",
+      "box": [
+       0.52,
+       0.1,
+       0.85,
+       0.45
+      ]
+     }
+    ],
+    "data/spin/mp4_clean/fail_01.mp4": [
+     {
+      "kind": "short",
+      "box": [
+       0.52,
+       0.1,
+       0.85,
+       0.45
+      ]
+     }
+    ],
+    "data/spin/mp4_clean/fail_02.mp4": [
+     {
+      "kind": "short",
+      "box": [
+       0.52,
+       0.1,
+       0.85,
+       0.45
+      ]
+     }
+    ]
+   }
+  },
+  "dish": {
+   "bf": "domotic_dishTidyUp",
+   "quiet_eps": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "fail_eps": {
+    "5": [
+     {
+      "kind": "pose",
+      "box": [
+       0.0,
+       0.38,
+       0.5,
+       0.85
+      ]
+     }
+    ],
+    "6": [
+     {
+      "kind": "pose",
+      "box": [
+       0.15,
+       0.38,
+       0.5,
+       0.8
+      ]
+     }
+    ],
+    "7": [
+     {
+      "kind": "pose",
+      "box": [
+       0.4,
+       0.42,
+       0.6,
+       0.65
+      ],
+      "clear": false
+     }
+    ],
+    "8": [
+     {
+      "kind": "pose",
+      "box": [
+       0.1,
+       0.35,
+       0.45,
+       0.65
+      ],
+      "clear": false
+     }
+    ],
+    "9": [
+     {
+      "kind": "pose",
+      "box": [
+       0.28,
+       0.43,
+       0.45,
+       0.6
+      ],
+      "clear": false
+     }
+    ],
+    "10": [
+     {
+      "kind": "left",
+      "box": [
+       0.46,
+       0.46,
+       0.82,
+       0.62
+      ]
+     }
+    ],
+    "11": [
+     {
+      "kind": "left",
+      "box": [
+       0.7,
+       0.45,
+       0.86,
+       0.6
+      ]
+     }
+    ],
+    "12": [
+     {
+      "kind": "left",
+      "box": [
+       0.4,
+       0.45,
+       0.56,
+       0.62
+      ]
+     },
+     {
+      "kind": "left",
+      "box": [
+       0.58,
+       0.3,
+       0.72,
+       0.42
+      ]
+     },
+     {
+      "kind": "left",
+      "box": [
+       0.4,
+       0.5,
+       0.76,
+       0.62
+      ]
+     },
+     {
+      "kind": "left",
+      "box": [
+       0.72,
+       0.85,
+       0.86,
+       1.0
+      ]
+     }
+    ],
+    "13": [
+     {
+      "kind": "left",
+      "box": [
+       0.44,
+       0.52,
+       0.66,
+       0.74
+      ]
+     }
+    ],
+    "14": [
+     {
+      "kind": "left",
+      "box": [
+       0.44,
+       0.45,
+       0.82,
+       0.62
+      ]
+     }
+    ]
+   }
+  },
+  "veg": {
+   "bf": "domotic_vegetablesAndFruitsSorting",
+   "quiet_eps": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "fail_eps": {
+    "5": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.27,
+       0.2,
+       0.37,
+       0.38
+      ]
+     }
+    ],
+    "6": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.18,
+       0.28,
+       0.32,
+       0.48
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.86,
+       0.42,
+       0.96,
+       0.53
+      ]
+     }
+    ],
+    "7": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.15,
+       0.25,
+       0.35,
+       0.43
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.75,
+       0.27,
+       0.86,
+       0.4
+      ]
+     }
+    ],
+    "8": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.25,
+       0.22,
+       0.33,
+       0.4
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.72,
+       0.27,
+       0.82,
+       0.42
+      ]
+     }
+    ],
+    "9": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.22,
+       0.3,
+       0.36,
+       0.45
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.84,
+       0.18,
+       0.95,
+       0.3
+      ]
+     }
+    ],
+    "10": [
+     {
+      "kind": "short",
+      "box": [
+       0.0,
+       0.05,
+       0.37,
+       0.6
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.68,
+       0.2,
+       0.85,
+       0.5
+      ]
+     }
+    ],
+    "11": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.13,
+       0.25,
+       0.24,
+       0.42
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.84,
+       0.24,
+       0.95,
+       0.38
+      ]
+     }
+    ],
+    "12": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.08,
+       0.27,
+       0.27,
+       0.45
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.75,
+       0.32,
+       0.85,
+       0.42
+      ]
+     }
+    ],
+    "13": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.15,
+       0.25,
+       0.35,
+       0.45
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.75,
+       0.2,
+       0.86,
+       0.33
+      ]
+     }
+    ],
+    "14": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.12,
+       0.25,
+       0.37,
+       0.48
+      ]
+     },
+     {
+      "kind": "short",
+      "box": [
+       0.68,
+       0.05,
+       1.0,
+       0.6
+      ]
+     }
+    ],
+    "15": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.1,
+       0.27,
+       0.22,
+       0.4
+      ]
+     }
+    ],
+    "16": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.24,
+       0.24,
+       0.33,
+       0.37
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.76,
+       0.24,
+       0.95,
+       0.4
+      ]
+     }
+    ],
+    "17": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.28,
+       0.32,
+       0.37,
+       0.45
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.75,
+       0.24,
+       0.86,
+       0.38
+      ]
+     }
+    ],
+    "18": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.15,
+       0.3,
+       0.35,
+       0.48
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.84,
+       0.24,
+       0.95,
+       0.36
+      ]
+     }
+    ],
+    "19": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.2,
+       0.28,
+       0.32,
+       0.42
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.75,
+       0.25,
+       0.85,
+       0.4
+      ]
+     }
+    ]
+   },
+   "dev_wrong_zone": true
+  },
+  "groceries": {
+   "bf": "domotic_groceriesSorting",
+   "quiet_eps": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "fail_eps": {
+    "5": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.74,
+       0.36,
+       0.86,
+       0.5
+      ]
+     }
+    ],
+    "6": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.1,
+       0.32,
+       0.3,
+       0.6
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.66,
+       0.22,
+       0.76,
+       0.38
+      ]
+     }
+    ],
+    "7": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.05,
+       0.25,
+       0.3,
+       0.55
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.68,
+       0.25,
+       0.95,
+       0.55
+      ]
+     }
+    ],
+    "8": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.05,
+       0.38,
+       0.3,
+       0.62
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.68,
+       0.33,
+       0.85,
+       0.5
+      ]
+     }
+    ],
+    "9": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.05,
+       0.35,
+       0.22,
+       0.5
+      ]
+     }
+    ]
+   },
+   "dev_wrong_zone": true
+  },
+  "table": {
+   "bf": "domotic_setTheTable",
+   "quiet_eps": [
+    0,
+    1,
+    2,
+    3,
+    4
+   ],
+   "fail_eps": {
+    "5": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.33,
+       0.42,
+       0.42,
+       0.62
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.66,
+       0.4,
+       0.74,
+       0.6
+      ]
+     }
+    ],
+    "6": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.48,
+       0.6,
+       0.77,
+       0.97
+      ]
+     },
+     {
+      "kind": "short",
+      "box": [
+       0.48,
+       0.33,
+       0.72,
+       0.6
+      ]
+     }
+    ],
+    "8": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.62,
+       0.22,
+       0.74,
+       0.42
+      ]
+     }
+    ],
+    "9": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.27,
+       0.12,
+       0.38,
+       0.42
+      ]
+     },
+     {
+      "kind": "short",
+      "box": [
+       0.48,
+       0.33,
+       0.72,
+       0.6
+      ]
+     }
+    ],
+    "10": [
+     {
+      "kind": "wrong",
+      "box": [
+       0.85,
+       0.25,
+       1.0,
+       0.55
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.15,
+       0.35,
+       0.32,
+       0.58
+      ]
+     }
+    ],
+    "11": [
+     {
+      "kind": "short",
+      "box": [
+       0.55,
+       0.55,
+       0.7,
+       0.75
+      ]
+     }
+    ],
+    "12": [
+     {
+      "kind": "pose",
+      "box": [
+       0.55,
+       0.52,
+       0.7,
+       0.75
+      ]
+     },
+     {
+      "kind": "wrong",
+      "box": [
+       0.58,
+       0.38,
+       0.8,
+       0.62
+      ]
+     }
+    ],
+    "13": [
+     {
+      "kind": "pose",
+      "box": [
+       0.66,
+       0.55,
+       0.86,
+       0.8
+      ]
+     }
+    ],
+    "14": [
+     {
+      "kind": "pose",
+      "box": [
+       0.76,
+       0.42,
+       0.97,
+       0.62
+      ]
+     }
+    ]
+   }
+  }
+ }
+}

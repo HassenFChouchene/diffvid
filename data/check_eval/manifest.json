@@ -1,0 +1,39 @@
+{
+ "note": "Extra tasks for experiments/check_eval.py (the tasks of data/teach_eval/manifest.json are scored too). Labels were made by eye from first/last frames BEFORE running the checks. ok=false runs may list faults: boxes [x0,y0,x1,y1] of what is wrong at the end.",
+ "tasks": {
+  "cups": {
+   "source": "kantine/stacking_cups (human), kantine/eval_act_stacking_cups_1 (ACT), kantine/eval_diffusion_stacking_cups_1 (Diffusion); Apache-2.0; camera logitech_1",
+   "teach": ["data/stacking_cups/stacking_cups/logitech_1/episode_000000.mp4", "data/stacking_cups/stacking_cups/logitech_1/episode_000001.mp4",
+             "data/stacking_cups/stacking_cups/logitech_1/episode_000002.mp4", "data/stacking_cups/stacking_cups/logitech_1/episode_000003.mp4",
+             "data/stacking_cups/stacking_cups/logitech_1/episode_000004.mp4", "data/stacking_cups/stacking_cups/logitech_1/episode_000005.mp4",
+             "data/stacking_cups/stacking_cups/logitech_1/episode_000008.mp4", "data/stacking_cups/stacking_cups/logitech_1/episode_000009.mp4",
+             "data/stacking_cups/stacking_cups/logitech_1/episode_000010.mp4", "data/stacking_cups/stacking_cups/logitech_1/episode_000011.mp4",
+             "data/stacking_cups/stacking_cups/logitech_1/episode_000012.mp4", "data/stacking_cups/stacking_cups/logitech_1/episode_000013.mp4",
+             "data/stacking_cups/stacking_cups/logitech_1/episode_000014.mp4", "data/stacking_cups/stacking_cups/logitech_1/episode_000015.mp4"],
+   "labels": "data/stacking_cups/labels.json",
+   "unseen_good": ["data/stacking_cups/stacking_cups/logitech_1/episode_000016.mp4", "data/stacking_cups/stacking_cups/logitech_1/episode_000017.mp4",
+                   "data/stacking_cups/stacking_cups/logitech_1/episode_000018.mp4", "data/stacking_cups/stacking_cups/logitech_1/episode_000019.mp4"]
+  },
+  "screws": {
+   "source": "BotFails industrial_screws_sorting (Apache-2.0), camera logitech_1; all 10 test runs are failures (dropped screws or screws in the wrong plate)",
+   "teach": ["data/botfails/BotFails/normal_train/industrial_screws_sorting_expert/videos/chunk-000/observation.images.logitech_1/episode_000000.mp4",
+             "data/botfails/BotFails/normal_train/industrial_screws_sorting_expert/videos/chunk-000/observation.images.logitech_1/episode_000015.mp4",
+             "data/botfails/BotFails/normal_train/industrial_screws_sorting_expert/videos/chunk-000/observation.images.logitech_1/episode_000017.mp4",
+             "data/botfails/BotFails/normal_train/industrial_screws_sorting_expert/videos/chunk-000/observation.images.logitech_1/episode_000018.mp4"],
+   "runs": {
+    "data/botfails/BotFails/normal_train/industrial_screws_sorting_expert/videos/chunk-000/observation.images.logitech_1/episode_000016.mp4": {"ok": true},
+    "data/botfails/BotFails/normal_train/industrial_screws_sorting_expert/videos/chunk-000/observation.images.logitech_1/episode_000019.mp4": {"ok": true},
+    "data/botfails/BotFails/test/industrial_screws_sorting_anomaly/videos/chunk-000/observation.images.logitech_1/episode_000000.mp4": {"ok": false},
+    "data/botfails/BotFails/test/industrial_screws_sorting_anomaly/videos/chunk-000/observation.images.logitech_1/episode_000001.mp4": {"ok": false},
+    "data/botfails/BotFails/test/industrial_screws_sorting_anomaly/videos/chunk-000/observation.images.logitech_1/episode_000002.mp4": {"ok": false},
+    "data/botfails/BotFails/test/industrial_screws_sorting_anomaly/videos/chunk-000/observation.images.logitech_1/episode_000003.mp4": {"ok": false, "faults": [{"box": [0.15, 0.85, 0.24, 0.93]}, {"box": [0.57, 0.82, 0.75, 0.95]}, {"box": [0.65, 0.71, 0.72, 0.76]}]},
+    "data/botfails/BotFails/test/industrial_screws_sorting_anomaly/videos/chunk-000/observation.images.logitech_1/episode_000004.mp4": {"ok": false},
+    "data/botfails/BotFails/test/industrial_screws_sorting_anomaly/videos/chunk-000/observation.images.logitech_1/episode_000005.mp4": {"ok": false},
+    "data/botfails/BotFails/test/industrial_screws_sorting_anomaly/videos/chunk-000/observation.images.logitech_1/episode_000006.mp4": {"ok": false, "faults": [{"box": [0.53, 0.77, 0.66, 0.84]}, {"box": [0.62, 0.73, 0.71, 0.77]}]},
+    "data/botfails/BotFails/test/industrial_screws_sorting_anomaly/videos/chunk-000/observation.images.logitech_1/episode_000007.mp4": {"ok": false, "faults": [{"box": [0.25, 0.8, 0.38, 0.88]}, {"box": [0.63, 0.71, 0.75, 0.75]}]},
+    "data/botfails/BotFails/test/industrial_screws_sorting_anomaly/videos/chunk-000/observation.images.logitech_1/episode_000008.mp4": {"ok": false, "faults": [{"box": [0.59, 0.73, 0.72, 0.8]}]},
+    "data/botfails/BotFails/test/industrial_screws_sorting_anomaly/videos/chunk-000/observation.images.logitech_1/episode_000009.mp4": {"ok": false, "faults": [{"box": [0.53, 0.79, 0.62, 0.87]}]}
+   }
+  }
+ }
+}

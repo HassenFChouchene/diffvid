@@ -1,0 +1,26 @@
+{
+ "source": "kantine/stacking_cups (human demos), kantine/eval_act_stacking_cups_1 (ACT), kantine/eval_diffusion_stacking_cups_1 (Diffusion); Apache-2.0; camera logitech_1 (top-down)",
+ "task": "Grasp the orange cup and stack it in the blue cup",
+ "note": "Labelled by eye from the first and last frames BEFORE running teach/check. ok = orange cup ends inside the blue cup.",
+ "teach": ["stacking_cups/0", "stacking_cups/1", "stacking_cups/2", "stacking_cups/3", "stacking_cups/4", "stacking_cups/5"],
+ "runs": {
+  "stacking_cups/6": {"ok": true}, "stacking_cups/7": {"ok": true},
+  "eval_act_stacking_cups_1/0": {"ok": true}, "eval_act_stacking_cups_1/1": {"ok": true},
+  "eval_act_stacking_cups_1/2": {"ok": false, "why": "orange cup ends beside the blue cup at the top edge; start differs (blue cup at the board's top edge)"},
+  "eval_act_stacking_cups_1/3": {"ok": false, "why": "orange cup still near the paper, arm still reaching at the end"},
+  "eval_act_stacking_cups_1/4": {"ok": true}, "eval_act_stacking_cups_1/5": {"ok": true}, "eval_act_stacking_cups_1/6": {"ok": true},
+  "eval_act_stacking_cups_1/7": {"ok": false, "why": "orange cup on its side next to the blue cup"},
+  "eval_act_stacking_cups_1/8": {"ok": true},
+  "eval_act_stacking_cups_1/9": {"ok": false, "why": "orange cup not in the blue cup; start differs (blue cup at the top edge)"},
+  "eval_diffusion_stacking_cups_1/0": {"ok": false, "why": "orange cup left on the board's lower edge"},
+  "eval_diffusion_stacking_cups_1/1": {"ok": false, "why": "orange cup at the robot, not stacked"},
+  "eval_diffusion_stacking_cups_1/2": {"ok": false, "why": "orange cup back on the paper; start differs (orange cup at the robot)"},
+  "eval_diffusion_stacking_cups_1/3": {"ok": false, "why": "orange cup still on the paper, arm reaching"},
+  "eval_diffusion_stacking_cups_1/4": {"ok": false, "why": "orange cup at the robot, not stacked"},
+  "eval_diffusion_stacking_cups_1/5": {"ok": null, "why": "unsure: orange cup on the blue cup with the gripper still on it"},
+  "eval_diffusion_stacking_cups_1/6": {"ok": false, "why": "orange cup never moved from the paper"},
+  "eval_diffusion_stacking_cups_1/7": {"ok": false, "why": "orange cup moved a little on the paper, not stacked"},
+  "eval_diffusion_stacking_cups_1/8": {"ok": false, "why": "orange cup still on the paper"},
+  "eval_diffusion_stacking_cups_1/9": {"ok": false, "why": "orange cup still on the paper, arm reaching"}
+ }
+}
