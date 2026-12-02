@@ -1,0 +1,1281 @@
+"""Teach once from good runs, then check every new run (`rollout-diff teach` / `rollout-diff check`).
+
+No VLM, no per-task rules, no fixed object lists. Everything is learnt from good runs of the task:
+  - robot-free start / end pictures of each run (Grounding DINO + SAM 2.1 robot cut-out, or --mask-model),
+  - 32x32 DINOv2-reg features of those pictures,
+  - zones: places that receive things in most good runs (empty-looking alike at the start, varied at the end),
+  - the normal end state: good-run end features around every cell,
+  - thresholds from leave-one-out over the good runs (no good run is flagged by the others).
+
+A check reports task-agnostic end-state claims, each with the evidence it rests on:
+  UNEXPECTED    something looks unexpected at the end outside the task regions
+  INCOMPLETE    a task region changed much less from start to end than in every good run
+  WRONG TARGET  what ended up in one task region looks like what good runs leave in another
+  WRONG STATE   a spot inside a task region looks unlike every good run's end
+  WRONG LAYOUT  a task region's overall end arrangement is unlike every good run's
+"""
+import base64
+import functools
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from . import report as R
+from .core import load_run
+from .object_diff import OBJ_LAYERS, _pair_diff_32, _sharp_plates
+from .world.config import G
+from .world.match import _box3_smooth
+from .world.models import patch_tokens_reg_layers
+
+# Let the usual side-by-side video report (report.write_html) draw and grade check claims too.
+R.COLORS.update({"UNEXPECTED": "#dc2626", "INCOMPLETE": "#ea580c", "WRONG TARGET": "#c026d3", "WRONG STATE": "#0891b2",
+                 "WRONG SPOT": "#7c3aed", "SPOT EMPTY": "#a16207", "WRONG LAYOUT": "#0e7490", "VANISHED": "#be123c",
+                 "ALREADY DONE": "#d97706"})
+R.FAILS.update({"UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT", "VANISHED"})
+
+WIN = 2              # +-2 cells (about +-6 % of the frame) of position tolerance against good runs
+CHANGE_THR = 0.35    # start-vs-end distance (same run) that counts as "something changed here"
+ZONE_SHARE = 0.6     # a zone receives things in at least 60 % of good runs
+MIN_CELLS = 4        # smallest claim: 4 of 32x32 cells
+LEFT_FLOOR = 0.30    # UNEXPECTED never fires below this end-state distance, however quiet the good runs were
+LEFT_MARGIN = 0.05   # ... and needs this much more than the worst good run at that place (leave-one-out)
+SHORT_FRAC = 0.5     # a region fill below half of the smallest good-run fill -> INCOMPLETE
+SMALL_CELLS = 2      # a thin or small thing on the unsmoothed map: at least 2 patches over its own leave-one-out bar
+OBJ_THR = 0.5        # a placed thing: cells whose start-vs-end distance is at least this (stronger than CHANGE_THR)
+WRONG_MARGIN = 0.02  # WRONG TARGET needs this much more than the worst good-run item (leave-one-out)
+SUBZONES = False     # (off: no measured gain) keep separate landing spots separate (knife, fork, plate, glass) instead of merging them
+IN_ZONE = True       # also judge each zone's end look against the good runs (wrong pose or state in the right place)
+SPOTS = False        # (off: +14 false claims, 1/22 good runs flagged) inside a zone: things put where no good run puts anything / a place every good run fills left empty
+ZONE_LOOK = True     # the whole zone's end arrangement (4x4 layout fingerprint) vs every good run's
+VANISH = False       # (off: +15 false claims, 7/22 good runs flagged) something left its place and arrived nowhere
+SPOT_TOL = 1         # one cell of slack for places inside a zone (finer than WIN: placement inside a zone is precise)
+DEPTH = False        # (off: flagged 16/22 good runs) Depth Anything V2 Small (Apache-2.0) on the start/end pictures as a second channel
+DEPTH_MULT = 1.1     # depth bar = worst held-out good run x 1.1 (the convention calibrate uses for timing)
+LAYOUT_STRONG = 1.35 # strong 4x4 spatial rearrangement ratio that triggers WRONG LAYOUT on its own
+CONTENT_STRONG = 1.25 # strong order-invariant (k=1) content shift ratio that triggers WRONG LAYOUT on its own
+LAYOUT_FLOOR = 0.005 # minimum cosine bar for layout/content ratios (absorbs float16 rounding on identical runs)
+ZONE_VIS_MIN = 0.65  # minimum unoccluded share of a region required before flagging INCOMPLETE
+SELF_BG = True       # within-frame self-background check under cross-session lighting shifts (off when lighting matches)
+SELF_BG_K = 8        # distant static background anchors used per cell
+SELF_BG_STORE = 24   # candidate anchors stored (sorted best-first) so arm-occluded anchors fall back cleanly
+SELF_BG_DIST = 4     # minimum grid distance (cells) from a cell to its background anchors
+SELF_BG_LUMA = 15.0  # minimum static-background luminance shift (LAB L) to activate cross-session self-bg
+SELF_BG_MAT = 24.0   # max teach material distance (chroma + texture + mild L) to treat a cell as background-like
+SELF_BG_CHK = 32.0   # max same-frame full LAB+texture distance to confirm a cell matches this run's own background
+SELF_BG_FLAT = 12.0  # max local std_L and edge gradient for flat background surfaces (excludes textured/3D objects)
+
+
+# ---------------------------------------------------------------- one run -> robot-free state
+def _grid(mask, g=G):
+    return cv2.resize(mask.astype(np.float32), (g, g), interpolation=cv2.INTER_AREA) >= 0.72
+
+
+def _fuse(F):
+    """(L, G, G, D) multi-layer tokens -> (G, G, D) unit vectors."""
+    v = F.mean(0) if F.ndim == 4 else F
+    return (v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-8)).astype(np.float32)
+
+
+FINE_WIDTH = 768     # full-resolution pictures for small things: native size, at most twice the normal width (memory)
+
+
+def _load_fine(spec, fps, cam):
+    from .core import episode_frames, video_frames
+    if "#" in str(spec):
+        root, ep = str(spec).rsplit("#", 1)
+        return episode_frames(int(ep), fps, size=None, root=root, cam=cam, width=FINE_WIDTH)
+    w = int(cv2.VideoCapture(str(spec)).get(cv2.CAP_PROP_FRAME_WIDTH)) or FINE_WIDTH
+    return video_frames(spec, fps, size=None, width=min(w, FINE_WIDTH))
+
+
+def _fine_features(start, end):
+    """Two full-resolution pictures -> (G2, G2, D) features each (G2 = 2 G): DINOv2 on 2 x 2 tiles, stitched."""
+    def tiles(im):
+        h, w = im.shape[:2]
+        return [im[:h // 2, :w // 2], im[:h // 2, w // 2:], im[h // 2:, :w // 2], im[h // 2:, w // 2:]]
+    T = patch_tokens_reg_layers(tiles(start) + tiles(end), layers=OBJ_LAYERS)
+    stitch = lambda t: np.concatenate([np.concatenate([t[0], t[1]], axis=-2), np.concatenate([t[2], t[3]], axis=-2)], axis=-3)
+    return _fuse(stitch(T[:4])), _fuse(stitch(T[4:]))
+
+
+@functools.lru_cache(maxsize=1)
+def _depth_model():
+    import torch
+    from transformers import DepthAnythingForDepthEstimation     # USE_TF=0 is set by .world.models
+    name = "depth-anything/Depth-Anything-V2-Small-hf"           # Apache-2.0 (Base/Large are non-commercial)
+    try:
+        m = DepthAnythingForDepthEstimation.from_pretrained(name, local_files_only=True)
+    except Exception:
+        m = DepthAnythingForDepthEstimation.from_pretrained(name)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    m = m.to(dev).eval()
+    return m.half() if dev == "cuda" else m
+
+
+def depth_maps(imgs):
+    """RGB pictures -> (G, G) relative depth per picture, normalised by its own median and spread, so runs of the
+    same fixed camera can be compared cell by cell."""
+    import torch
+    m = _depth_model()
+    dev, dt = next(m.parameters()).device, next(m.parameters()).dtype
+    x = np.stack([cv2.resize(im, (518, 392), interpolation=cv2.INTER_AREA) for im in imgs]).astype(np.float32) / 255
+    x = (x - np.array([0.485, 0.456, 0.406], np.float32)) / np.array([0.229, 0.224, 0.225], np.float32)
+    with torch.no_grad():
+        d = m(pixel_values=torch.as_tensor(x).permute(0, 3, 1, 2).to(dev, dt)).predicted_depth.float().cpu().numpy()
+    out = []
+    for di in d:
+        g = cv2.resize(di, (G, G), interpolation=cv2.INTER_AREA)
+        med = float(np.median(g))
+        out.append(((g - med) / (1.4826 * float(np.median(np.abs(g - med))) + 1e-6)).astype(np.float32))
+    return out
+
+
+def window_min_absdiff(D, bank, bank_valid, win=WIN):
+    """Per cell, the smallest |depth difference| to any valid bank cell within +-win cells."""
+    best = np.full(D.shape, np.inf, np.float32)
+    gh, gw = D.shape
+    for X, V in zip(bank, bank_valid):
+        for dy in range(-win, win + 1):
+            for dx in range(-win, win + 1):
+                ya0, ya1, yb0, yb1 = max(0, -dy), gh - max(0, dy), max(0, dy), gh - max(0, -dy)
+                xa0, xa1, xb0, xb1 = max(0, -dx), gw - max(0, dx), max(0, dx), gw - max(0, -dx)
+                diff = np.where(V[yb0:yb1, xb0:xb1], np.abs(D[ya0:ya1, xa0:xa1] - X[yb0:yb1, xb0:xb1]), np.inf)
+                np.minimum(best[ya0:ya1, xa0:xa1], diff, out=best[ya0:ya1, xa0:xa1])
+    return np.where(np.isfinite(best), best, 0.0).astype(np.float32)
+
+
+def run_state(run, fps=10, cam="side", mask_model=None, log=None, fine=False, spec=None):
+    """A video / LeRobot episode (or its frames) -> robot-free start and end pictures plus 32x32 features."""
+    frames = load_run(run, fps=fps, cam=cam) if isinstance(run, (str, Path)) else run
+    if mask_model is None:
+        from .robot_mask import estimate_robot_cover
+        rob, kf = estimate_robot_cover(frames, log=log, return_keyframes=True)
+        pl = _sharp_plates(frames, rob=rob, kf_masks=kf)
+        cover = np.asarray(rob, np.float32).max(0)                  # where the arm was at any time (16x16)
+        kf_idx, kf_m = kf
+        arm_end = (kf_m[-1].astype(bool)
+                   if len(kf_m) and int(kf_idx[-1]) == len(frames) - 1 and float(kf_m[-1].mean()) < 0.90
+                   else cv2.resize(np.asarray(rob[-1], np.float32), frames.shape[2:0:-1], interpolation=cv2.INTER_LINEAR) >= 0.2)
+    else:
+        from .world.plates import _frame_motion_envelope, _sample_indices
+        pl = _sharp_plates(frames, mask_model=mask_model)
+        idx = _sample_indices(len(frames))
+        env = _frame_motion_envelope(frames)
+        cover = np.asarray(mask_model(frames, idx, env)).any(0).astype(np.float32)
+        arm_end = np.asarray(mask_model(frames, [len(frames) - 1], env))[0]
+    reach = cv2.resize(cover, (G, G), interpolation=cv2.INTER_AREA) >= 0.2
+    F0, F1 = patch_tokens_reg_layers([pl["start_plate"], pl["end_plate"]], layers=OBJ_LAYERS)
+    out = dict(S=_fuse(F0), E=_fuse(F1), valid_s=_grid(pl["valid_start"]), valid_e=_grid(pl["valid_end"]),
+               change=_pair_diff_32(None, None, F0, F1, rad=1), start_img=pl["start_plate"],
+               end_img=pl["end_plate"], reach=reach, n=len(frames), arm_end=arm_end)
+    if DEPTH:
+        out["D_s"], out["D_e"] = depth_maps([pl["start_plate"], pl["end_plate"]])
+    spec = spec or (run if isinstance(run, (str, Path)) else None)
+    if fine and spec is not None:            # same robot cut-out, applied to full-resolution frames
+        ff = _load_fine(spec, fps, cam)
+        if mask_model is None:
+            kf_idx, kf_m = kf
+            up = [cv2.resize(np.asarray(m, np.uint8), (ff.shape[2], ff.shape[1]), interpolation=cv2.INTER_NEAREST) > 0
+                  for m in kf_m]
+            pf = _sharp_plates(ff, rob=rob, kf_masks=(kf_idx, up))
+        else:
+            pf = _sharp_plates(ff, mask_model=mask_model)
+        g2 = 2 * G
+        out.update(zip(("S_fine", "E_fine"), _fine_features(pf["start_plate"], pf["end_plate"])))
+        out.update(valid_s_fine=_grid(pf["valid_start"], g2), valid_e_fine=_grid(pf["valid_end"], g2),
+                   end_img_fine=pf["end_plate"])
+    return out
+
+
+# ---------------------------------------------------------------- shared maths
+def window_max_sim(F, bank, bank_valid, win=WIN):
+    """Per cell, the best cosine similarity of F[y, x] to any valid bank feature within +-win cells."""
+    best = np.full(F.shape[:2], -1.0, np.float32)
+    gh, gw = F.shape[:2]
+    for X, V in zip(bank, bank_valid):
+        X = X.astype(np.float32)
+        for dy in range(-win, win + 1):
+            for dx in range(-win, win + 1):
+                ya0, ya1, yb0, yb1 = max(0, -dy), gh - max(0, dy), max(0, dy), gh - max(0, -dy)
+                xa0, xa1, xb0, xb1 = max(0, -dx), gw - max(0, dx), max(0, dx), gw - max(0, -dx)
+                sim = (F[ya0:ya1, xa0:xa1] * X[yb0:yb1, xb0:xb1]).sum(-1)
+                sim = np.where(V[yb0:yb1, xb0:xb1], sim, -1.0)
+                np.maximum(best[ya0:ya1, xa0:xa1], sim, out=best[ya0:ya1, xa0:xa1])
+    return best
+
+
+def _spread(feats):
+    """Mean pairwise cosine distance across runs, per cell: how much a place varies between good runs."""
+    n, acc = len(feats), np.zeros((G, G), np.float32)
+    for i in range(n):
+        for j in range(i + 1, n):
+            acc += 1.0 - (feats[i] * feats[j]).sum(-1)
+    return acc / max(1, n * (n - 1) // 2)
+
+
+def _components(mask, min_cells=MIN_CELLS):
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    return [lab == k for k in range(1, n) if stats[k, cv2.CC_STAT_AREA] >= min_cells]
+
+
+def zone_layout(E, valid, zm, k=4):
+    """A zone's end arrangement: its box split into k x k blocks, mean feature per block (zone and robot-free cells
+    only), concatenated and normalised. Things lying elsewhere or in another pose change the layout, not just a spot."""
+    ys, xs = np.nonzero(zm)
+    sub, m = E[ys.min():ys.max() + 1, xs.min():xs.max() + 1], (zm & valid)[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    parts = []
+    for rows in np.array_split(np.arange(sub.shape[0]), k):
+        for cols in np.array_split(np.arange(sub.shape[1]), k):
+            blk, mk = sub[np.ix_(rows, cols)], m[np.ix_(rows, cols)]
+            parts.append(blk[mk].mean(0) if mk.any() else np.zeros(E.shape[-1], np.float32))
+    v = np.concatenate(parts)
+    return (v / max(float(np.linalg.norm(v)), 1e-8)).astype(np.float32)
+
+
+def _residual(A, B):
+    """What is in A but not in B, per cell: A minus its part along B, normalised."""
+    r = A - (A * B).sum(-1, keepdims=True) * B
+    return r / np.maximum(np.linalg.norm(r, axis=-1, keepdims=True), 1e-6)
+
+
+def departures_and_matches(s, d_end, d_start, bar, outside, arrive):
+    """Things that left their place in this run: changed, clear at the end like good runs (d_end <= bar) and occupied
+    at the start (d_start > bar), outside the zones. For each, how well its look matches anything that arrived
+    (best cosine between what left and what came, cell by cell). Returns [(component, best match)]."""
+    changed = _changed(s)
+    left = _residual(s["S"], s["E"])                            # what was there at the start
+    came = _residual(s["E"], s["S"])[changed & arrive]         # what is new at the end, where things arrive
+    out = []
+    for comp in _components(changed & outside & (d_end <= bar) & (d_start > bar)):
+        v = left[comp].mean(0)
+        v = v / max(float(np.linalg.norm(v)), 1e-6)
+        out.append((comp, float((came @ v).max()) if len(came) else -1.0))
+    return out
+
+
+def _grow_apart(comps, steps):
+    """Grow each component by `steps` cells (8-neighbour), a cell going to whichever reaches it first: no merging."""
+    lab = np.zeros((G, G), np.int32)
+    for k, c in enumerate(comps, 1):
+        lab[c] = k
+    k3 = np.ones((3, 3), np.uint8)
+    for _ in range(steps):
+        free = lab == 0
+        for k in range(1, len(comps) + 1):
+            grow = (cv2.dilate((lab == k).astype(np.uint8), k3) > 0) & free & (lab == 0)
+            lab[grow] = k
+    return [lab == k for k in range(1, len(comps) + 1)]
+
+
+def _box(mask):
+    ys, xs = np.nonzero(mask)
+    gh, gw = mask.shape
+    return [round(xs.min() / gw, 4), round(ys.min() / gh, 4), round((xs.max() + 1) / gw, 4), round((ys.max() + 1) / gh, 4)]
+
+
+def where(box):
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    v = "top" if cy < 0.34 else "bottom" if cy > 0.66 else ""
+    h = "left" if cx < 0.34 else "right" if cx > 0.66 else ""
+    return "-".join(p for p in (v, h) if p) or "middle"
+
+
+def colour(img, box):
+    """Plain colour word of the dominant pixels in `box` (HSV bins, no model)."""
+    h, w = img.shape[:2]
+    crop = img[int(box[1] * h):max(int(box[1] * h) + 1, int(box[3] * h)),
+               int(box[0] * w):max(int(box[0] * w) + 1, int(box[2] * w))]
+    hsv = cv2.cvtColor(crop, cv2.COLOR_RGB2HSV).reshape(-1, 3).astype(np.float32)
+    sat = hsv[hsv[:, 1] >= 60]
+    if len(sat) < 0.25 * len(hsv):
+        v = float(np.median(hsv[:, 2]))
+        return "dark" if v < 70 else "white" if v > 185 else "grey"
+    hue = float(np.median(sat[:, 0]))
+    for lim, name in ((8, "red"), (20, "orange"), (33, "yellow"), (80, "green"), (100, "cyan"), (130, "blue"),
+                      (150, "purple"), (170, "pink")):
+        if hue < lim:
+            return name
+    return "red"
+
+
+# ---------------------------------------------------------------- teach
+def _changed(s):
+    return (s["change"] >= CHANGE_THR) & s["valid_s"] & s["valid_e"]
+
+
+def _objects(s, zones):
+    """Things placed in each zone: strongly changed cell groups, each described by WHAT WAS ADDED there
+    (end feature minus its own start feature), so the container around it does not decide the match."""
+    r = s["E"] - (s["E"] * s["S"]).sum(-1, keepdims=True) * s["S"]
+    r /= np.maximum(np.linalg.norm(r, axis=-1, keepdims=True), 1e-6)
+    strong = (s["change"] >= OBJ_THR) & s["valid_s"] & s["valid_e"]
+    out = []
+    for z, zm in enumerate(zones):
+        for comp in _components(strong & zm, min_cells=3):
+            v = r[comp].mean(0)
+            out.append((z, comp, (v / max(float(np.linalg.norm(v)), 1e-6)).astype(np.float32)))
+    return out
+
+
+def _margin(v, z, descs, zone_of):
+    """How much more a placed thing looks like another zone's good-run things than like its own zone's."""
+    if not len(descs):
+        return -2.0, z
+    sims = descs @ v
+    own = sims[zone_of == z].max() if (zone_of == z).any() else -1.0
+    if not (zone_of != z).any():
+        return -2.0, z
+    k = int(np.argmax(np.where(zone_of != z, sims, -9.0)))
+    return float(sims[k] - own), int(zone_of[k])
+
+
+def teach(states, runs=(), task="", log=print):
+    """Good-run states -> a taught model (dict of arrays + meta)."""
+    n = len(states)
+    if n < 2:
+        raise ValueError("teach needs at least 2 good runs (3-5 recommended)")
+    changed = np.stack([_changed(s) for s in states])
+    share = changed.mean(0)
+    var_s, var_e = _spread([s["S"] for s in states]), _spread([s["E"] for s in states])
+    raw = (share >= ZONE_SHARE) & (var_e > var_s)                 # receives things, rather than gives them away
+    if SUBZONES:                    # each landing spot grows by WIN on its own; neighbours never merge into one zone
+        zones = _grow_apart(_components(raw, min_cells=2), WIN)  # (no gap closing first: that joins neighbours)
+        zones = [z for z in zones if z.sum() >= MIN_CELLS]
+    else:
+        raw = cv2.morphologyEx(raw.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        raw = cv2.dilate(raw, np.ones((2 * WIN + 1, 2 * WIN + 1), np.uint8)) > 0   # things land a little apart each run
+        zones = _components(raw)
+    zones.sort(key=lambda m: _box(m)[0])
+    zone_any = np.any(zones, axis=0) if zones else np.zeros((G, G), bool)
+    near_zone = cv2.dilate(zone_any.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+
+    fills = [[int((changed[r] & zm).sum()) for r in range(n)] for zm in zones]
+    # The slot map: where inside the zones good runs put things, and (leave-one-out) how large a held-out good run's
+    # odd spots and empty usual places can get, so normal slot-to-slot variation is not reported.
+    look, look_meta = {}, {}
+    if ZONE_LOOK and zones and n >= 3:          # each zone's 4x4 spatial layout + 1x1 order-invariant content
+        L = np.stack([[zone_layout(s["E"], s["valid_e"], zm, k=4) for zm in zones] for s in states])   # (n, Z, 16*D)
+        L1 = np.stack([[zone_layout(s["E"], s["valid_e"], zm, k=1) for zm in zones] for s in states])  # (n, Z, D)
+        bars, c_bars = [], []
+        for z in range(len(zones)):
+            sims = L[:, z] @ L[:, z].T
+            bars.append(round(float(max(1.0 - np.max(np.delete(sims[r], r)) for r in range(n))) * DEPTH_MULT, 4))
+            s1 = L1[:, z] @ L1[:, z].T
+            c_bars.append(round(float(max(1.0 - np.max(np.delete(s1[r], r)) for r in range(n))) * DEPTH_MULT, 4))
+        look = dict(zone_layouts=L.astype(np.float16), zone_contents=L1.astype(np.float16))
+        look_meta = dict(zone_look_bar=bars, zone_content_bar=c_bars)
+    spots, spot_meta = {}, {}
+    if SPOTS and zones:
+        zone_all = np.any(zones, axis=0)
+        arr = np.stack([changed[r] & zone_all for r in range(n)])
+        tk = np.ones((2 * SPOT_TOL + 1, 2 * SPOT_TOL + 1), np.uint8)
+        nov, mis = [0], [0]
+        for r in range(n):
+            others = np.delete(arr, r, 0)
+            nov += [int(c.sum()) for c in _components(arr[r] & ~(cv2.dilate(others.any(0).astype(np.uint8), tk) > 0), 1)]
+            mis += [int(c.sum()) for c in _components(others.all(0) & ~(cv2.dilate(arr[r].astype(np.uint8), tk) > 0), 1)]
+        spots, spot_meta = dict(arr_bank=arr), dict(spot_novel_max=max(nov), spot_missing_max=max(mis))
+    # Workspace: where the arm reaches or things change in good runs (+-WIN). Chairs, shelves and people in the
+    # background are outside it, so nothing is reported there.
+    seen = changed.any(0) | np.any([s.get("reach", np.zeros((G, G), bool)) for s in states], axis=0)
+    k5 = np.ones((2 * WIN + 1, 2 * WIN + 1), np.uint8)
+    workspace = (cv2.dilate(seen.astype(np.uint8), k5) > 0) if seen.any() else np.ones((G, G), bool)
+    objs = [(z, v, r) for r, s in enumerate(states) for z, _, v in _objects(s, zones)]
+    D = states[0]["E"].shape[-1]
+    obj_desc = np.stack([v for _, v, _ in objs]) if objs else np.zeros((0, D), np.float32)
+    obj_zone = np.array([z for z, _, _ in objs], int)
+    obj_run = np.array([r for _, _, r in objs], int)
+
+    # Leave-one-out: how far each good run's end state is from the other good runs, per place.
+    E_bank, Ve_bank = [s["E"] for s in states], [s["valid_e"] for s in states]
+    loo, loo_raw = np.zeros((n, G, G), np.float32), np.zeros((n, G, G), np.float32)
+    for r in range(n):
+        others = [k for k in range(n) if k != r]
+        d = 1.0 - window_max_sim(E_bank[r], [E_bank[k] for k in others], [Ve_bank[k] for k in others])
+        loo[r] = np.where(Ve_bank[r], _box3_smooth(d, Ve_bank[r])[0], 0.0)
+        loo_raw[r] = np.where(Ve_bank[r], d, 0.0)
+    k3 = np.ones((3, 3), np.uint8)
+    left_thr = np.maximum(cv2.dilate(loo.max(0), k3) + LEFT_MARGIN, LEFT_FLOOR).astype(np.float32)
+    # VANISHED bar: in good runs everything that leaves its place arrives somewhere; the worst such match.
+    van_meta = {}
+    if VANISH and zones:
+        arrive = np.ones((G, G), bool)                         # what arrived: anywhere newly occupied
+        matches = []
+        for r in range(n):
+            others = [k for k in range(n) if k != r]
+            d0 = 1.0 - window_max_sim(states[r]["S"], [E_bank[k] for k in others], [Ve_bank[k] for k in others])
+            d0 = np.where(states[r]["valid_s"], _box3_smooth(d0, states[r]["valid_s"])[0], 0.0)
+            matches += [m for _, m in departures_and_matches(states[r], loo[r], d0, left_thr, ~near_zone & workspace,
+                                                              arrive)]
+        if matches:
+            van_meta = dict(vanish_bar=round(min(matches), 4), n_departures=len(matches))
+    # Same idea on the unsmoothed map (thin or small things the smoothing erases), but that map is noisier, so its
+    # margin is learnt: the smallest margin at which no good run, held out, shows a single small spot against the
+    # bar built from the other good runs.
+    def _spots(m):
+        for r in range(n):
+            bar = np.maximum(cv2.dilate(np.delete(loo_raw, r, 0).max(0), k3) + m, LEFT_FLOOR)
+            if _components((loo_raw[r] > bar) & Ve_bank[r] & ~near_zone, min_cells=SMALL_CELLS):
+                return True
+        return False
+    small_margin = next((m for m in np.arange(LEFT_MARGIN, 1.0, 0.01) if not _spots(m)), None)
+    left_thr_raw = (np.maximum(cv2.dilate(loo_raw.max(0), k3) + small_margin, LEFT_FLOOR).astype(np.float32)
+                    if small_margin is not None and n >= 3 else np.full((G, G), 9.0, np.float32))   # 9 = path off
+    fine = {}
+    if n >= 3 and all("E_fine" in s for s in states):           # full-resolution 64x64 grid for small things
+        Ef, Vf = [s["E_fine"] for s in states], [s["valid_e_fine"] for s in states]
+        g2 = Ef[0].shape[0]
+        wf = WIN * g2 // G                                      # same tolerance in real distance
+        up = lambda m: cv2.resize(m.astype(np.uint8), (g2, g2), interpolation=cv2.INTER_NEAREST) > 0
+        near_f, ws_f = up(near_zone), up(workspace)
+        loo_f = np.stack([np.where(Vf[r], 1.0 - window_max_sim(Ef[r], [Ef[k] for k in range(n) if k != r],
+                                                               [Vf[k] for k in range(n) if k != r], win=wf), 0.0)
+                          for r in range(n)])
+
+        def _spots_f(m):
+            for r in range(n):
+                bar = np.maximum(cv2.dilate(np.delete(loo_f, r, 0).max(0), k3) + m, LEFT_FLOOR)
+                if _components((loo_f[r] > bar) & Vf[r] & ~near_f & ws_f, min_cells=SMALL_CELLS):
+                    return True
+            return False
+        mf = next((m for m in np.arange(LEFT_MARGIN, 1.0, 0.01) if not _spots_f(m)), None)
+        if mf is not None:
+            fine = dict(E_fine_bank=np.stack(Ef).astype(np.float16), Ve_fine_bank=np.stack(Vf),
+                        left_thr_fine=np.maximum(cv2.dilate(loo_f.max(0), k3) + mf, LEFT_FLOOR).astype(np.float32))
+
+    depth = {}
+    if DEPTH and all("D_e" in s for s in states):
+        DE = [s["D_e"] for s in states]
+        dl = np.zeros((n, G, G), np.float32)
+        for r in range(n):
+            dd = window_min_absdiff(DE[r], [DE[k] for k in range(n) if k != r], [Ve_bank[k] for k in range(n) if k != r])
+            dl[r] = np.where(Ve_bank[r], _box3_smooth(dd, Ve_bank[r])[0], 0.0)
+        depth = dict(D_bank=np.stack(DE).astype(np.float32),
+                     depth_thr=np.maximum(cv2.dilate(dl.max(0), k3) * DEPTH_MULT, 1e-3).astype(np.float32))
+
+    # WRONG ZONE bar: no good-run object may look more like another zone than the other good runs allow.
+    loo_m = [_margin(v, z, obj_desc[obj_run != r], obj_zone[obj_run != r])[0] for z, v, r in objs]
+    wrong_thr = (max(loo_m) + WRONG_MARGIN) if len(zones) > 1 and loo_m else None
+
+    meta = dict(version=1, task=task, runs=[str(x) for x in runs], n_runs=n, grid=G,
+                zones=[dict(id=z + 1, box=_box(zm), where=where(_box(zm)), fills=fills[z],
+                            receives_in=int((changed[:, zm].any(1)).sum())) for z, zm in enumerate(zones)],
+                wrong_thr=None if wrong_thr is None else round(float(wrong_thr), 3), n_objects=len(objs), **spot_meta, **look_meta, **van_meta,
+                left_thr_median=round(float(np.median(left_thr[~near_zone])) if (~near_zone).any() else LEFT_FLOOR, 3),
+                params=dict(WIN=WIN, CHANGE_THR=CHANGE_THR, ZONE_SHARE=ZONE_SHARE, MIN_CELLS=MIN_CELLS,
+                            LEFT_FLOOR=LEFT_FLOOR, LEFT_MARGIN=LEFT_MARGIN, SHORT_FRAC=SHORT_FRAC,
+                            OBJ_THR=OBJ_THR, WRONG_MARGIN=WRONG_MARGIN))
+    if log:
+        log(f"taught from {n} good runs: {len(zones)} zone(s) "
+            + ", ".join(f"zone {z['id']} ({z['where']}) receives in {z['receives_in']}/{n} runs, fill {min(z['fills'])}-{max(z['fills'])} cells"
+                        for z in meta["zones"]))
+    self_bg = _learn_self_bg(states, zones, changed)
+    return dict(meta=meta, E_bank=np.stack(E_bank).astype(np.float16), Ve_bank=np.stack(Ve_bank),
+                zones=np.stack(zones) if zones else np.zeros((0, G, G), bool), obj_desc=obj_desc.astype(np.float16),
+                obj_zone=obj_zone, left_thr=left_thr, left_thr_raw=left_thr_raw, workspace=workspace, S_small=np.stack([_pool(s["S"]) for s in states]).astype(np.float16),
+                preview=states[0]["end_img"], **fine, **depth, **spots, **look, **self_bg)
+
+
+def _patch_mat(img_rgb):
+    """RGB image -> (G, G, 5) local LAB + texture descriptor [L, a, b, std_L, grad] with zero positional bias."""
+    lab = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    L = lab[..., 0]
+    gx = cv2.Sobel(L, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(L, cv2.CV_32F, 0, 1, ksize=3)
+    grad = cv2.magnitude(gx, gy) * 0.25
+    m_lab = cv2.resize(lab, (G, G), interpolation=cv2.INTER_AREA)
+    m_L2 = cv2.resize(L * L, (G, G), interpolation=cv2.INTER_AREA)
+    std_L = np.sqrt(np.maximum(0.0, m_L2 - m_lab[..., 0] ** 2))
+    m_g = cv2.resize(grad, (G, G), interpolation=cv2.INTER_AREA)
+    return np.stack([m_lab[..., 0], m_lab[..., 1], m_lab[..., 2], std_L, m_g], axis=-1).astype(np.float32)
+
+
+_W_MAT = np.array([0.25, 2.5, 2.5, 1.8, 1.2], np.float32)   # material match across illumination gradients
+_W_CHK = np.array([0.80, 2.5, 2.5, 1.8, 1.2], np.float32)   # same-frame verification (full brightness + chroma + texture)
+
+
+def _learn_self_bg(states, zones, changed):
+    """Learn per-cell distant static background anchors from good runs so cross-session lighting shifts on bare
+    surfaces (table, desk mat) are recognised within-frame without ever absorbing real objects."""
+    if not SELF_BG or len(states) < 3 or any(s.get("end_img") is None for s in states):
+        return {}
+    if float(np.std(states[0]["end_img"])) < 5.0:           # constant synthetic test image
+        return {}
+    n = len(states)
+    tE = np.stack([s["E"] for s in states])
+    tVs = np.stack([s["valid_s"] for s in states])
+    tVe = np.stack([s["valid_e"] for s in states])
+    tM = np.stack([_patch_mat(s["end_img"]) for s in states])
+    za = np.any(zones, axis=0) if len(zones) else np.zeros((G, G), bool)
+    pool = (changed.mean(0) < 0.1) & (tVs.mean(0) > 0.8) & (tVe.mean(0) > 0.8) & ~za
+    pool_idx = np.flatnonzero(pool.ravel())
+    if len(pool_idx) < SELF_BG_K + 4:
+        return {}
+    py, px = np.divmod(pool_idx, G)
+    gy, gx = np.divmod(np.arange(G * G), G)
+    dist2 = (gy[:, None] - py[None, :]) ** 2 + (gx[:, None] - px[None, :]) ** 2
+    F_mat = (tM * _W_MAT).reshape(n, G * G, 5)
+    avg_d = np.zeros((G * G, len(pool_idx)), np.float32)
+    for r in range(n):
+        avg_d += np.linalg.norm(F_mat[r][:, None, :] - F_mat[r][pool_idx][None, :, :], axis=-1)
+    avg_d = np.where(dist2 >= SELF_BG_DIST ** 2, avg_d / n, 1e6)
+    k_store = min(SELF_BG_STORE, len(pool_idx))
+    anchors = pool_idx[np.argsort(avg_d, axis=1)[:, :k_store]]
+    anc_top = anchors[:, :SELF_BG_K]
+    d_mat = np.stack([np.median(np.linalg.norm(F_mat[r][:, None, :] - F_mat[r][anc_top], axis=-1), axis=1) for r in range(n)])
+    p90_mat = np.percentile(d_mat, 90, axis=0).reshape(G, G)
+    F_chk = (tM * _W_CHK).reshape(n, G * G, 5)
+    d_chk = np.stack([np.median(np.linalg.norm(F_chk[r][:, None, :] - F_chk[r][anc_top], axis=-1), axis=1) for r in range(n)])
+    p90_chk = np.percentile(d_chk, 90, axis=0).reshape(G, G)
+    bg_end = tE.mean(0)
+    bg_end /= np.maximum(np.linalg.norm(bg_end, axis=-1, keepdims=True), 1e-8)
+    flat = (np.median(tM[..., 3], axis=0) < SELF_BG_FLAT) & (np.median(tM[..., 4], axis=0) < SELF_BG_FLAT)
+    return dict(
+        self_bg_anc=anchors.astype(np.int16),
+        self_bg_mat=p90_mat.astype(np.float16),
+        self_bg_chk=p90_chk.astype(np.float16),
+        self_bg_end=bg_end.astype(np.float16),
+        self_bg_L=tM[..., 0].mean(0).astype(np.float16),
+        self_bg_pool=pool,
+        self_bg_flat=flat,
+    )
+
+
+def _apply_self_bg(model, s):
+    """When a run has a genuine cross-session lighting shift on static background pixels, replace DINOv2 end features
+    ONLY on flat background-like cells confirmed to match this run's own distant static background anchors."""
+    if not SELF_BG or "self_bg_anc" not in model or s.get("end_img") is None:
+        return s
+    if float(np.std(s["end_img"])) < 5.0:
+        return s
+    rM = _patch_mat(s["end_img"])
+    rc = _changed(s)
+    pool = model["self_bg_pool"].astype(bool)
+    L_t = model["self_bg_L"].astype(np.float32)
+    L_b = rM[..., 0]
+    mid = pool & ~rc & s["valid_e"] & (L_t >= 25.0) & (L_t <= 235.0)
+    if int(mid.sum()) < 20:
+        return s
+    luma_shift = float(np.median(np.abs(L_b[mid] - L_t[mid])))
+    if luma_shift < SELF_BG_LUMA:                           # same lighting session: stay 100% untouched
+        return s
+    rF = (rM * _W_CHK).reshape(G * G, 5)
+    anc = model["self_bg_anc"].astype(np.int32)
+    ok_a = (~rc & s["valid_e"]).ravel()
+    med_b = np.full(G * G, 1e6, np.float32)
+    for p in range(G * G):
+        valid_a = anc[p][ok_a[anc[p]]][:SELF_BG_K]          # first K valid anchors (gracefully skips arm-occluded ones)
+        if len(valid_a) >= 3:
+            med_b[p] = float(np.median(np.linalg.norm(rF[p] - rF[valid_a], axis=-1)))
+    med_b = med_b.reshape(G, G)
+    p90_mat = model["self_bg_mat"].astype(np.float32)
+    p90_chk = model["self_bg_chk"].astype(np.float32)
+    flat_ok = model["self_bg_flat"].astype(bool) & (rM[..., 3] < SELF_BG_FLAT) & (rM[..., 4] < SELF_BG_FLAT)
+    is_own_bg = (p90_mat <= SELF_BG_MAT) & flat_ok & (med_b <= np.maximum(SELF_BG_CHK, p90_chk + 8.0)) & s["valid_e"]
+    if not is_own_bg.any():
+        return s
+    bg_end = model["self_bg_end"].astype(np.float32)
+    return dict(s, E=np.where(is_own_bg[..., None], bg_end, s["E"]).astype(np.float32))
+
+
+def _pool(F):
+    """(G, G, D) -> (G/2, G/2, D) unit vectors: a small start picture, to find the good run that started most alike."""
+    v = F.reshape(G // 2, 2, G // 2, 2, -1).mean((1, 3))
+    return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-8)
+
+
+def pick_ref(model, s):
+    """The taught good run whose start looks most like this run's start (the A side of the video report)."""
+    runs = model["meta"]["runs"]
+    if not runs:
+        return None
+    if "S_small" not in model:                       # file taught before this was stored
+        return runs[0]
+    sims = (model["S_small"].astype(np.float32) * _pool(s["S"])[None]).sum(-1).mean((1, 2))
+    return runs[int(np.argmax(sims))]
+
+
+def save(model, path):
+    ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(model["preview"], cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80])
+    with open(path, "wb") as fh:          # open file handle: numpy keeps the name (no '.npz' appended)
+        np.savez_compressed(fh, meta=np.array(json.dumps(model["meta"])), preview=np.frombuffer(jpg, np.uint8),
+                            **{k: v for k, v in model.items() if isinstance(v, np.ndarray) and k != "preview"})
+
+
+def load(path):
+    z = np.load(path, allow_pickle=False)
+    m = {k: z[k] for k in z.files if k not in ("meta", "preview")}
+    m["meta"] = json.loads(str(z["meta"]))
+    m["preview"] = cv2.cvtColor(cv2.imdecode(z["preview"], cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+    return m
+
+
+# ---------------------------------------------------------------- check
+def check(model, s, small_parts=False):
+    """A run's state -> list of claims (kind, text, box, evidence), checked against the taught good runs."""
+    s = _apply_self_bg(model, s)
+    meta, zones = model["meta"], model["zones"].astype(bool)
+    E_bank = model["E_bank"].astype(np.float32)
+    obj_desc, obj_zone = model["obj_desc"].astype(np.float32), model["obj_zone"]
+    n_good, nz = meta["n_runs"], len(zones)
+    changed = _changed(s)
+    claims = []
+    ws = model["workspace"].astype(bool) if "workspace" in model else np.ones((G, G), bool)
+
+    zone_any = np.any(zones, axis=0) if nz else np.zeros((G, G), bool)
+    near_zone = cv2.dilate(zone_any.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    short = []
+    for z in range(nz):
+        info, zm = meta["zones"][z], zones[z]
+        vis = float(((s["valid_s"] & s["valid_e"]) & zm).sum()) / max(int(zm.sum()), 1)
+        if vis < ZONE_VIS_MIN:
+            continue                                     # arm occludes this region; cannot reliably claim incomplete
+        fill, lo = int((changed & zm).sum()), min(info["fills"])
+        if fill < SHORT_FRAC * lo:
+            short.append(f"region {info['id']} ({info['where']})")
+            claims.append(dict(kind="INCOMPLETE", box=info["box"], score=round(fill / max(lo, 1), 3), since="end",
+                               zone_idx=z, fill=fill, lo=lo, hi=max(info["fills"]),
+                               text=f"region {info['id']} ({info['where']}) changed much less than in good runs",
+                               evidence=f"{fill} changed cells; good runs {lo}-{max(info['fills'])}"))
+
+    # End state vs good runs' end states; and, at the same spots, this run's START vs good runs' end states:
+    # occupied at the start AND at the end = the things there were never put away.
+    raw = np.where(s["valid_e"], 1.0 - window_max_sim(s["E"], E_bank, model["Ve_bank"]), 0.0)
+    raw0 = np.where(s["valid_s"], 1.0 - window_max_sim(s["S"], E_bank, model["Ve_bank"]), 0.0)
+    d = np.where(s["valid_e"], _box3_smooth(raw, s["valid_e"])[0], 0.0)
+    d0 = np.where(s["valid_s"], _box3_smooth(raw0, s["valid_s"])[0], 0.0)
+    # Second channel: depth, with its own leave-one-out bar. A spot is judged by the stronger channel relative to its
+    # bar: 1.0 = as far as the worst held-out good run went, in look or in depth.
+    use_depth = DEPTH and "depth_thr" in model and "D_e" in s
+    ratio, ratio0 = d / model["left_thr"], d0 / model["left_thr"]
+    if use_depth:
+        Db, Vb = list(model["D_bank"]), list(model["Ve_bank"])
+        dd = np.where(s["valid_e"], _box3_smooth(window_min_absdiff(s["D_e"], Db, Vb), s["valid_e"])[0], 0.0)
+        dd0 = np.where(s["valid_s"], _box3_smooth(window_min_absdiff(s["D_s"], Db, Vb), s["valid_s"])[0], 0.0)
+        ratio, ratio0 = np.maximum(ratio, dd / model["depth_thr"]), np.maximum(ratio0, dd0 / model["depth_thr"])
+
+    def ev(comp):
+        e = f"look {float(d[comp].max()):.2f} vs at most {float(model['left_thr'][comp].min()):.2f}"
+        if use_depth:
+            e += f", depth {float(dd[comp].max()):.2f} vs at most {float(model['depth_thr'][comp].min()):.2f}"
+        return e + f" in {n_good} good runs (leave-one-out)"
+    ones = np.ones((G, G), np.float32)
+    found = [(c, ratio, ratio0, ones, s["valid_s"], s["end_img"], ev(c))
+             for c in _components((ratio > 1.0) & s["valid_e"] & ~near_zone & ws)]
+    taken = np.zeros((G, G), bool)
+    for c, *_ in found:
+        taken |= cv2.dilate(c.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    if small_parts and "left_thr_fine" in model and "E_fine" in s:     # opt-in: small things, full-resolution grid
+        g2 = s["E_fine"].shape[0]
+        up = lambda m: cv2.resize(m.astype(np.uint8), (g2, g2), interpolation=cv2.INTER_NEAREST) > 0
+        Ebf, Vbf, wf = model["E_fine_bank"].astype(np.float32), model["Ve_fine_bank"], WIN * g2 // G
+        rawf = np.where(s["valid_e_fine"], 1.0 - window_max_sim(s["E_fine"], Ebf, Vbf, win=wf), 0.0)
+        raw0f = np.where(s["valid_s_fine"], 1.0 - window_max_sim(s["S_fine"], Ebf, Vbf, win=wf), 0.0)
+        found += [(c, rawf, raw0f, model["left_thr_fine"], s["valid_s_fine"], s["end_img_fine"],
+                   f"look {float(rawf[c].max()):.2f} vs at most {float(model['left_thr_fine'][c].min()):.2f} in {n_good} "
+                   f"good runs (leave-one-out, full-resolution grid)") for c in _components(
+            (rawf > model["left_thr_fine"]) & s["valid_e_fine"] & up(~near_zone) & ~up(taken) & up(ws), min_cells=SMALL_CELLS)]
+    elif small_parts and "left_thr_raw" in model:   # older files: coarse unsmoothed map, its own learnt bar
+        found += [(c, raw, raw0, model["left_thr_raw"], s["valid_s"], s["end_img"],
+                   f"look {float(raw[c].max()):.2f} vs at most {float(model['left_thr_raw'][c].min()):.2f} in {n_good} "
+                   f"good runs (leave-one-out)") for c in _components(
+            (raw > model["left_thr_raw"]) & s["valid_e"] & ~near_zone & ~taken & ws, min_cells=SMALL_CELLS)]
+    for comp, dm, dm0, bar, vs, img, evid in found:
+        box, peak = _box(comp), float(dm[comp].max())
+        seen0 = comp & vs
+        from_start = bool(seen0.any()) and float(dm0[seen0].mean()) > float(bar[seen0].mean())
+        what = f"{colour(img, box)} area"
+        text = (f"{what} here ({where(box)}) at the end; already present at the start (unchanged)"
+                if from_start else f"{what} here ({where(box)}) at the end; changed or appeared during the run")
+        text += f"; differs from all {n_good} good runs at the end"
+        if short:
+            text += f", and {' and '.join(short)} changed much less than in good runs"
+        claims.append(dict(kind="UNEXPECTED", text=text, box=box, score=round(peak, 3),
+                           since="start" if from_start else "end", evidence=evid))
+    claims.sort(key=lambda c: c["kind"] != "UNEXPECTED")        # outside-region claims first, then task regions
+    if meta.get("wrong_thr") is not None:
+        for z, comp, v in _objects(s, zones):
+            m, other = _margin(v, z, obj_desc, obj_zone)
+            if m > meta["wrong_thr"]:
+                info, box = meta["zones"][z], _box(comp)
+                claims.append(dict(kind="WRONG TARGET", box=box, score=round(m, 3),
+                                   text=f"{colour(s['end_img'], box)} item in region {info['id']} ({info['where']}); "
+                                        f"it looks like what good runs leave in region {other + 1} ({meta['zones'][other]['where']})",
+                                   evidence=f"look-alike margin {m:+.2f} vs at most {meta['wrong_thr'] - WRONG_MARGIN:+.2f} "
+                                            f"for any good-run item (leave-one-out over {meta['n_objects']} items)"))
+    if VANISH and meta.get("vanish_bar") is not None:    # left its place, arrived nowhere (worse than any good run)
+        for comp, best in departures_and_matches(s, d, d0, model["left_thr"], ~near_zone & ws, np.ones((G, G), bool)):
+            if best < meta["vanish_bar"]:
+                box = _box(comp)
+                claims.append(dict(kind="VANISHED", box=box, score=round(best, 3),
+                                   text=f"{colour(s['start_img'], box)} object(s) left this place ({where(box)}) and "
+                                        f"are not visible anywhere at the end",
+                                   evidence=f"best look match with anything that arrived {best:.2f}; in the "
+                                            f"{n_good} good runs every thing that left matched at least "
+                                            f"{meta['vanish_bar']:.2f} ({meta['n_departures']} departures)"))
+    if ZONE_LOOK and nz and "zone_layouts" in model:     # two-scale region layout (4x4 spatial + 1x1 content)
+        L = model["zone_layouts"].astype(np.float32)
+        L1 = model["zone_contents"].astype(np.float32) if "zone_contents" in model else None
+        c_bars = meta.get("zone_content_bar")
+        for z in range(nz):
+            dist = 1.0 - float(np.max(L[:, z] @ zone_layout(s["E"], s["valid_e"], zones[z], k=4)))
+            bar = max(float(meta["zone_look_bar"][z]), LAYOUT_FLOOR)
+            r4 = dist / bar
+            if L1 is not None and c_bars is not None and z < len(c_bars):
+                dist1 = 1.0 - float(np.max(L1[:, z] @ zone_layout(s["E"], s["valid_e"], zones[z], k=1)))
+                bar1 = max(float(c_bars[z]), LAYOUT_FLOOR)
+                r1 = dist1 / bar1
+                fired = (r4 > LAYOUT_STRONG) or (r4 > 1.0 and r1 > 1.0) or (r1 > CONTENT_STRONG)
+                score = round(max(r4, r1), 3)
+                ev_str = (f"layout {dist:.3f} vs {bar:.3f} ({r4:.2f}x), "
+                          f"content {dist1:.3f} vs {bar1:.3f} ({r1:.2f}x)")
+            else:
+                fired = r4 > 1.0
+                score = round(r4, 3)
+                ev_str = f"layout distance {dist:.3f} vs at most {bar:.3f} (worst held-out good run x 1.1)"
+            if fired:
+                info = meta["zones"][z]
+                claims.append(dict(kind="WRONG LAYOUT", box=info["box"], score=score,
+                                   text=f"region {info['id']} ({info['where']}): overall arrangement at the end is unlike every "
+                                        f"good run's",
+                                   evidence=ev_str))
+    if SPOTS and nz and "arr_bank" in model:    # inside a zone, but not where the good runs put things
+        arrb, tk = model["arr_bank"].astype(bool), np.ones((2 * SPOT_TOL + 1, 2 * SPOT_TOL + 1), np.uint8)
+        mine = changed & zone_any
+        zone_of = lambda comp: meta["zones"][int(np.argmax([(comp & z).sum() for z in zones]))]
+        for comp in _components(mine & ~(cv2.dilate(arrb.any(0).astype(np.uint8), tk) > 0), meta["spot_novel_max"] + 1):
+            info, box = zone_of(comp), _box(comp)
+            claims.append(dict(kind="WRONG SPOT", box=box, score=int(comp.sum()),
+                               text=f"{colour(s['end_img'], box)} area in region {info['id']} ({info['where']}), where "
+                                    f"({where(box)}) no good run changes",
+                               evidence=f"{int(comp.sum())} cells used by none of the {n_good} good runs; a held-out good "
+                                        f"run had at most {meta['spot_novel_max']}"))
+        for comp in _components(arrb.all(0) & ~(cv2.dilate(mine.astype(np.uint8), tk) > 0), meta["spot_missing_max"] + 1):
+            info, box = zone_of(comp), _box(comp)
+            claims.append(dict(kind="SPOT EMPTY", box=box, score=int(comp.sum()),
+                               text=f"region {info['id']} ({info['where']}): the spot every good run changes ({where(box)}) "
+                                    f"is unchanged in this run",
+                               evidence=f"{int(comp.sum())} cells filled in all {n_good} good runs; a held-out good run "
+                                        f"missed at most {meta['spot_missing_max']}"))
+    if IN_ZONE and nz:              # the region's end state itself (wrong pose, state, or shape), same bars
+        wrong = np.zeros((G, G), bool)
+        for c in claims:
+            if c["kind"] in ("WRONG TARGET", "WRONG SPOT"):
+                b = c["box"]
+                wrong[int(b[1] * G):int(np.ceil(b[3] * G)), int(b[0] * G):int(np.ceil(b[2] * G))] = True
+        for comp in _components((ratio > 1.0) & s["valid_e"] & near_zone & ws & ~wrong):
+            info, box = meta["zones"][int(np.argmax([(comp & z).sum() for z in zones]))], _box(comp)
+            claims.append(dict(kind="WRONG STATE", box=box, score=round(float(ratio[comp].max()), 3),
+                               text=f"{colour(s['end_img'], box)} area in region {info['id']} ({info['where']}): "
+                                    f"the end here looks unlike every good run's end", evidence=ev(comp)))
+    # If a region had low start->end change ONLY because it ALREADY started in the goal end state (and ends
+    # matching the good runs, with no WRONG STATE / WRONG LAYOUT / WRONG TARGET there), report amber ALREADY DONE.
+    if nz and "S_small" in model and any(c["kind"] == "INCOMPLETE" for c in claims):
+        Sb = list(model["S_small"].astype(np.float32))
+        d_to_sg = 1.0 - window_max_sim(_pool(s["S"]), Sb, [np.ones((G // 2, G // 2), bool)] * len(Sb), win=1)
+        reg_bad_kinds = ("WRONG STATE", "WRONG LAYOUT", "WRONG TARGET", "WRONG SPOT", "SPOT EMPTY")
+        for c in claims:
+            if c["kind"] != "INCOMPLETE" or "zone_idx" not in c:
+                continue
+            z = c["zone_idx"]
+            info, zm = meta["zones"][z], zones[z]
+            zb = info["box"]
+            end_bad = any(
+                x["kind"] in reg_bad_kinds and x.get("box") and _touch(x["box"], zb, m=0.0)
+                for x in claims
+            )
+            if end_bad:
+                continue
+            zm_v = zm & s["valid_s"]
+            zm16 = zm.reshape(G // 2, 2, G // 2, 2).any((1, 3))
+            if not zm_v.any() or not zm16.any():
+                continue
+            d_eg = float(raw0[zm_v].mean())
+            d_sg = float(d_to_sg[zm16].mean())
+            if d_eg + 0.08 < d_sg:
+                c.update(
+                    kind="ALREADY DONE", type="difference", box=None,
+                    text=f"region {info['id']} ({info['where']}) was already in the goal state at the start and matches good runs at the end",
+                    evidence=f"{c['fill']} changed cells (good runs {c['lo']}-{c['hi']}); start matched taught end {d_eg:.2f} vs taught start {d_sg:.2f}",
+                )
+    for c in claims:
+        for k in ("zone_idx", "fill", "lo", "hi"):
+            c.pop(k, None)
+    return claims
+
+
+# ---------------------------------------------------------------- pictures and report
+def draw(img, items, zones=(), workspace=None):
+    out = cv2.cvtColor(img, cv2.COLOR_RGB2BGR).copy()
+    h, w = out.shape[:2]
+    if workspace is not None and not workspace.all():         # the taught workspace: nothing is reported outside it
+        m = cv2.resize(workspace.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
+        cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(out, cs, -1, (255, 255, 255), 1)
+    for z in zones:
+        b = z["box"]
+        cv2.rectangle(out, (int(b[0] * w), int(b[1] * h)), (int(b[2] * w), int(b[3] * h)), (200, 160, 40), 1)
+        cv2.putText(out, f"region {z['id']}", (int(b[0] * w) + 3, int(b[1] * h) + 14), 0, 0.45, (200, 160, 40), 1)
+    col = {"UNEXPECTED": (40, 40, 230), "INCOMPLETE": (0, 165, 255), "WRONG TARGET": (200, 40, 200), "WRONG STATE": (178, 145, 8),
+           "WRONG SPOT": (237, 58, 124), "SPOT EMPTY": (7, 98, 161), "WRONG LAYOUT": (144, 116, 14), "VANISHED": (60, 18, 190)}
+    for i, it in enumerate(items, 1):
+        b = it.get("box")
+        if not b or it.get("kind") == "WRONG LAYOUT":               # timing items & whole-region layout claims: no box
+            continue
+        cv2.rectangle(out, (int(b[0] * w), int(b[1] * h)), (int(b[2] * w), int(b[3] * h)), col.get(it["kind"], (0, 0, 255)), 2)
+        cv2.putText(out, str(i), (int(b[0] * w) + 3, int(b[3] * h) - 4), 0, 0.6, col.get(it["kind"], (0, 0, 255)), 2)
+    return out
+
+
+def settled_at(frames, box, tail=5, floor=8.0):
+    """First frame from which the box region looks like its final state and stays that way (pixel distance to the
+    mean of the last `tail` frames, lightly smoothed). Anything passing over it (the arm) pushes this LATER, never
+    earlier, so a box is never shown before what it marks is true."""
+    h, w = frames.shape[1:3]
+    x0, y0 = int(box[0] * w), int(box[1] * h)
+    x1, y1 = max(x0 + 2, int(box[2] * w)), max(y0 + 2, int(box[3] * h))
+    crops = np.stack([cv2.resize(f[y0:y1, x0:x1], (24, 24), interpolation=cv2.INTER_AREA) for f in frames]).astype(np.float32)
+    end = crops[-tail:].mean(0)
+    dist = np.abs(crops - end).mean((1, 2, 3))
+    dist = np.convolve(dist, np.ones(3) / 3, mode="same")
+    thr = max(floor, 3.0 * float(np.median(dist[-tail:])))
+    away = np.nonzero(dist[:-tail] > thr)[0]
+    return int(away[-1] + 1) if len(away) else 0
+
+
+def teach_timing(runs, fps, cam, prof_path):
+    """How long every part of the task normally takes (calibrate) and what normally varies mid-run (profile), learnt
+    from the good runs against the first one (leave-one-out bars), plus each good run's active time in seconds."""
+    from . import profile
+    from .core import calibrate, compare, fingerprints
+    A = fingerprints(load_run(runs[0], fps=fps, cam=cam))
+    active = []
+
+    def goods():
+        for g in runs[1:]:
+            Gf = fingerprints(load_run(g, fps=fps, cam=cam))
+            r = compare(A, Gf, fps=fps, spatial=False)
+            if not active:
+                active.append((r["trim_a"][1] - r["trim_a"][0]) / fps)       # the reference run itself
+            active.append((r["trim_b"][1] - r["trim_b"][0]) / fps)
+            yield Gf
+
+    quiet = lambda *_a, **_k: None
+    prof, light = profile.build(A, goods(), fps=fps, log=quiet)
+    floor = calibrate(A, light, fps=fps, fp="global", log=quiet)
+    profile.save(prof, prof_path)
+    # Whole-run time bars, leave-one-out: how far a good run can fall outside the others' range.
+    act = np.array(active, float)
+    over = max(0.0, max(act[r] - np.delete(act, r).max() for r in range(len(act))))
+    under = max(0.0, max(np.delete(act, r).min() - act[r] for r in range(len(act))))
+    floor.update(ref=str(runs[0]), cam=cam, profile=Path(prof_path).name, active=[round(a, 2) for a in active],
+                 slow_bar=round(float(act.max() + over), 2), fast_bar=round(float(act.min() - under), 2))
+    return json.loads(json.dumps(floor, default=lambda o: o.tolist() if hasattr(o, "tolist") else float(o)))
+
+
+def in_workspace(model, box):
+    """At least half of the box lies in the taught workspace (always true for files taught without one)."""
+    if "workspace" not in model:
+        return True
+    ws = model["workspace"].astype(bool)
+    y0, y1 = int(box[1] * G), max(int(box[1] * G) + 1, int(np.ceil(box[3] * G)))
+    x0, x1 = int(box[0] * G), max(int(box[0] * G) + 1, int(np.ceil(box[2] * G)))
+    return float(ws[y0:y1, x0:x1].mean()) >= 0.5
+
+
+def _touch(b1, b2, m=1 / 16):
+    """Two boxes overlap or touch (one 16x16 cell of slack)."""
+    return not (b1[2] + m < b2[0] or b2[2] + m < b1[0] or b1[3] + m < b2[1] or b2[3] + m < b1[1])
+
+
+# A failure is a wrong end state; everything else (timing, a mid-run moment) is a difference from the good runs.
+END_KINDS = ("UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT", "VANISHED",
+             "NOT MOVED", "NOT PLACED", "DROPPED", "STILL HELD", "WRONG POSE", "EXTRA")      # the last six: --objects
+OBJECTS_HELP = ("also follow every object the robot moves with SAM 2.1 (NOT MOVED, NOT PLACED, WRONG TARGET, DROPPED, "
+                "STILL HELD, WRONG POSE, EXTRA); about 40 s per run on a cloud GPU, minutes on a laptop")
+
+
+def lasting(changed, box, win=WIN):
+    """Something stays different at this spot (+-win cells) between the start and the end picture. Dropped or moved
+    things do; reflections, shadows and arm edges seen mid-run do not."""
+    g = changed.shape[0]
+    r0, r1 = max(0, int(box[1] * g) - win), min(g, int(np.ceil(box[3] * g)) + win)
+    c0, c1 = max(0, int(box[0] * g) - win), min(g, int(np.ceil(box[2] * g)) + win)
+    return bool(changed[r0:r1, c0:c1].any())
+
+
+def group_unusual(items):
+    """Mid-run UNUSUAL moments at the same spot -> one item per spot: from its first to its last moment, at its
+    strongest level, over the union of their boxes. Many short blips at one place become one clear item."""
+    groups = []
+    for it in sorted(items, key=lambda x: x["b"][0]):
+        g = next((g for g in groups if _touch(it["box"], g[0]["box"])), None)    # same spot as the first: no chaining
+        if g is None:
+            groups.append([it])
+        else:
+            g.append(it)
+    out = []
+    for g in groups:
+        top = max(g, key=lambda x: x["score"])
+        spans = []                                                  # the separate moments, in time order
+        for x in sorted(g, key=lambda x: x["b"][0]):
+            if spans and x["b"][0] <= spans[-1][1] + 1:
+                spans[-1][1] = max(spans[-1][1], x["b"][1])
+            else:
+                spans.append([x["b"][0], x["b"][1]])
+        out.append(dict(top, a=[min(x["a"][0] for x in g), max(x["a"][1] for x in g)], spans=spans,
+                        b=[min(x["b"][0] for x in g), max(x["b"][1] for x in g)],
+                        step=min(x["step"] for x in g), end_step=max(x["end_step"] for x in g),
+                        box=[min(x["box"][0] for x in g), min(x["box"][1] for x in g),
+                             max(x["box"][2] for x in g), max(x["box"][3] for x in g)],
+                        frames=sum(x["frames"] for x in g), moments=len(g)))
+    return sorted(out, key=lambda x: -x["score"])
+
+
+def write_video_report(model, ref, run, fa, fb, claims, out, fps=10, res=None, floor_items=None, ref_note=None):
+    """The usual side-by-side video report of A and B in sync. Each claim is drawn on B from the moment its spot
+    reached its final state (`settled_at`) to the end; a zone that received too little is drawn on the last two
+    seconds. `res` (A = the timing reference) and `floor_items` add the learnt timing and mid-run checks."""
+    if res is None:
+        from .core import compare
+        res = compare(fa, fb, fps=fps, spatial=False)
+        res["items"] = []             # timing against one good run is not part of a check: only taught items are shown
+    (sa, ea), (sb, eb) = res["trim_a"], res["trim_b"]
+    na, nb, w = ea - sa, eb - sb, int(2 * fps)
+    items = []
+    for c in claims:
+        if c["kind"] not in R.COLORS:
+            continue
+        if c["kind"] == "INCOMPLETE":
+            t0 = max(0, nb - 1 - w)
+        elif c["kind"] == "ALREADY DONE":
+            t0 = 0
+        elif c.get("from_b") is not None:      # the spot first looked unusual mid-run (learnt from the good runs)
+            t0 = int(np.clip(c["from_b"], 0, nb - 1))
+        else:
+            t0 = min(nb - 1, settled_at(fb[sb:eb], c["box"]))
+        frac = t0 / max(nb - 1, 1)
+        when = "" if (c.get("from_b") is not None or c["kind"] == "ALREADY DONE") else f" (from B {(t0 + sb) / fps:.1f} s)"
+        box = None if c["kind"] in ("WRONG LAYOUT", "ALREADY DONE") else c["box"]
+        items.append(dict(kind=c["kind"], box=box, score=c.get("score", 0.0), info=False,
+                          detail=f"{c['text']}{when} [{c['evidence']}]", track=c.get("track"),
+                          a=[int(frac * (na - 1)), na - 1], b=[t0, nb - 1]))
+    res["spatial_items"] = list(res.get("spatial_items") or []) + items
+    verdict = "FAIL" if any(c["kind"] in END_KINDS for c in claims) else "PASS"
+    R.write_html(res, fa, fb, str(out), f"{ref} ({ref_note or 'taught good run that started most like B'})", run,
+                 floor_items=floor_items, gated=True, verdict=verdict,
+                 floor_note=f"checked against {model['meta']['n_runs']} taught good runs")
+
+
+def _slug(run):
+    p, _, ep = str(run).partition("#")
+    return "".join(ch if ch.isalnum() else "_" for ch in Path(p).stem + (f"_ep{ep}" if ep else ""))
+
+
+def _b64(bgr):
+    ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 82])
+    return base64.b64encode(buf).decode()
+
+
+def write_report(model, results, out):
+    """One self-contained HTML page: what was taught, then every checked run with its claims and evidence."""
+    import html as H
+    meta = model["meta"]
+    zl = "".join(f"<li>zone {z['id']} ({z['where']}): receives things in {z['receives_in']}/{meta['n_runs']} good runs, "
+                 f"{min(z['fills'])}-{max(z['fills'])} changed cells</li>" for z in meta["zones"]) or "<li>no zone found</li>"
+    cards = []
+    li = lambda c: f"<li><b>{H.escape(c['kind'])}</b> {H.escape(c['text'])}<br><span class=ev>{H.escape(c['evidence'])}</span></li>"
+    for r in results:
+        fl = [c for c in r["claims"] if c.get("type", "failure") in ("failure", "error")]   # end-state claims fail a run
+        df = [c for c in r["claims"] if c.get("type", "failure") == "difference"]
+        items = (("<li class=hd>Failed</li>" + "".join(map(li, fl)) if fl else "")
+                 + ("<li class=hd>Differs from the good runs</li>" + "".join(map(li, df)) if df else "")) \
+            or "<li class=ok>matches the good runs: nothing to report</li>"
+        img = f"<img src='data:image/jpeg;base64,{_b64(draw(r['end_img'], fl, meta['zones'], model.get('workspace')))}'>" if r.get("end_img") is not None else ""
+        state, tag = ("bad", f"failed ({len(fl)})") if fl else (("diff", f"differs ({len(df)})") if df else ("good", "ok"))
+        link = f" <a href='{H.escape(r['href'])}'>open video report &rarr;</a>" if r.get("href") else ""
+        cards.append(f"<section class='card {state}'><h2>{H.escape(r['name'])} <span class=tag>{tag}</span>{link}</h2>"
+                     f"<div class=row>{img}<ul>{items}</ul></div></section>")
+    page = f"""<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>rollout-diff check</title><style>
+:root{{--bg:#f5f6f8;--card:#fff;--ink:#17202a;--muted:#5c6773;--line:#d9dee4}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#11151b;--card:#1a2029;--ink:#e6ebf0;--muted:#97a3b1;--line:#2c3644}}}}
+body{{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,Segoe UI,sans-serif}}
+main{{max-width:1100px;margin:0 auto;padding:16px;display:grid;gap:12px}}
+.card{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px}}
+.card.bad{{border-left:5px solid #dc2626}} .card.good{{border-left:5px solid #16a34a}} .card.diff{{border-left:5px solid #d97706}}
+.hd{{list-style:none;font-weight:600;margin:6px 0 0 -18px}}
+h1{{font-size:20px;margin:0}} h2{{font-size:15px;margin:0 0 8px;word-break:break-all}}
+.row{{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-start}} img{{width:min(440px,100%);border-radius:6px}}
+ul{{margin:0;padding-left:18px;flex:1;min-width:240px}} li{{margin:4px 0}} .ev{{color:var(--muted);font-size:12.5px}}
+.ok{{color:#16a34a;list-style:none}} .tag{{font-weight:400;color:var(--muted);font-size:12.5px}} .muted{{color:var(--muted)}}
+</style></head><body><main>
+<section class=card><h1>rollout-diff check</h1><div class=muted>{H.escape(meta.get('task') or '')}</div>
+<p>Taught from {meta['n_runs']} good runs. The white outline is the workspace (where the arm reaches or things change in good runs); nothing outside it is reported. Task regions found:</p><ul>{zl}</ul>
+{(f"<p>Normal active time {min(meta['timing']['active']):.1f}-{max(meta['timing']['active']):.1f} s; speed of every part "
+  f"and mid-run look learnt against {H.escape(meta['timing']['ref'])}.</p>") if meta.get('timing') else
+ "<p class=muted>Timing not learnt (needs 4+ good runs).</p>"}
+<p class=muted>Red = failed: the end state is unlike every good run's (UNEXPECTED: an area outside the task regions differs from
+every good run's end; INCOMPLETE: a task region changed much less from start to end; WRONG TARGET: an item in one task region
+looks like what good runs leave in another; WRONG STATE / WRONG LAYOUT: a task region's local state or overall arrangement differs
+from the good runs'). Amber = differs: slower or faster,
+or a mid-run moment unlike the good runs at a spot that changed for good. Mid-run moments that leave nothing behind
+(reflections, shadows) are only listed in the video report. Bars come from leave-one-out over the good runs.</p></section>
+{''.join(cards)}
+</main></body></html>"""
+    Path(out).write_text(page, encoding="utf-8")
+
+
+def expand_runs(specs, episodes=None):
+    """Videos, folders of videos, LeRobot datasets (local or Hub) or 'dataset#ep' -> list of run specs."""
+    from .batch import _is_lerobot_dataset, _lerobot_total_episodes, _list_videos, parse_episodes
+    out = []
+    for s in specs:
+        if "#" in str(s) or Path(str(s)).is_file():
+            out.append(str(s))
+        elif _is_lerobot_dataset(s):
+            eps = parse_episodes(episodes, total=None if episodes else _lerobot_total_episodes(s), default_limit=5)
+            out += [f"{s}#{e}" for e in eps]
+        else:
+            vids = _list_videos(s)
+            if episodes:
+                vids = [vids[i] for i in parse_episodes(episodes, total=len(vids)) if 0 <= i < len(vids)]
+            out += [str(v) for v in vids]
+    return out
+
+
+def _args(prog, extra):
+    import argparse
+    ap = argparse.ArgumentParser(prog=prog)
+    ap.add_argument("--episodes", help="episodes / video indices to use, e.g. '0-4' (default: first 5 of a dataset)")
+    ap.add_argument("--cam", default="side", help="camera name for LeRobot datasets")
+    ap.add_argument("--fps", type=int, default=10)
+    ap.add_argument("--mask-model", help="trained robot cut-out (separate package); default: Grounding DINO + SAM 2.1")
+    extra(ap)
+    return ap
+
+
+def _mask(args):
+    if not args.mask_model:
+        return None
+    from .cli import _spot
+    return _spot().mask_model(args.mask_model)
+
+
+def main_teach(argv):
+    ap = _args("rollout-diff teach", lambda ap: (
+        ap.add_argument("good", nargs="+", help="good runs: videos, a folder of videos, or a LeRobot dataset"),
+        ap.add_argument("--out", required=True, help="taught model file, e.g. my_task.teach"),
+        ap.add_argument("--objects", action="store_true", help=OBJECTS_HELP),
+        ap.add_argument("--tracker", choices=("sam2", "sam3"), default="sam2",
+                        help="object segmenter/tracker for --objects (sam2 default, sam3 requires sam3 package + weights)")))
+    args = ap.parse_args(argv)
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)       # the model, its timing profile and report go here
+    runs = expand_runs(args.good, args.episodes)
+    if len(runs) < 2:
+        raise SystemExit(f"teach needs at least 2 good runs (3-5 recommended), got {len(runs)}")
+    mm = _mask(args)
+    states, logs = [], []
+    for i, r in enumerate(runs, 1):
+        print(f"[{i}/{len(runs)}] {r}", flush=True)
+        if args.objects:
+            from . import objlog
+            fr = load_run(r, fps=args.fps, cam=args.cam)
+            states.append(run_state(fr, fps=args.fps, cam=args.cam, mask_model=mm, fine=True, spec=r))
+            logs.append(objlog.run_log(fr, states[-1], states[-1]["arm_end"], args.fps, tracker=args.tracker))
+        else:
+            states.append(run_state(r, fps=args.fps, cam=args.cam, mask_model=mm, fine=True))
+    model = teach(states, runs=runs, task=task_text(runs[0]))
+    model["meta"].update(fps=args.fps, cam=args.cam)
+    if args.objects:
+        model["meta"]["tracker"] = args.tracker
+        model["meta"]["objects"] = objlog.teach_objects(logs, zones=model["zones"])
+        print("objects taught: " + ("; ".join(
+            f"{p['colour']} from {where([*p['start'], *p['start']])} "
+            + ("ends on what stood there at the start" if p["rel"] == "anchor" else
+               f"ends at object {p['rel']}" if p["rel"] is not None else
+               f"ends in zone {p['zone_id'] + 1}" if p.get("zone_id") is not None else
+               f"ends within {p['bar']:.2f} of good-run spots")
+            for p in model["meta"]["objects"]["objects"]) or "none"), flush=True)
+    if len(runs) >= 4:                                              # timing needs a reference + 3 good runs
+        print("learning the normal speed of every part of the task ...", flush=True)
+        try:
+            tm = teach_timing(runs, args.fps, args.cam, str(Path(args.out).with_suffix(".profile.npz")))
+            model["meta"]["timing"] = tm
+            print(f"normal active time {min(tm['active']):.1f}-{max(tm['active']):.1f} s (reference {runs[0]})")
+        except Exception as exc:
+            print(f"(timing not learnt: {exc})")
+    else:
+        print("(timing not learnt: needs at least 4 good runs)")
+    save(model, args.out)
+    rep = str(Path(args.out).with_suffix(".teach.html"))
+    write_report(model, [dict(name=f"good run {i}: {r}", claims=[], end_img=s["end_img"])
+                         for i, (r, s) in enumerate(zip(runs, states), 1)], rep)
+    print(f"wrote {args.out}  (teach report: {rep})")
+    return 0
+
+
+def main_check(argv):
+    ap = _args("rollout-diff check", lambda ap: (
+        ap.add_argument("model", help="file written by 'rollout-diff teach'"),
+        ap.add_argument("runs", nargs="+", help="runs to check: videos, a folder of videos, or a LeRobot dataset"),
+        ap.add_argument("--out", default="check.html",
+                        help="HTML report: the video report for one run; a summary linking one video report per run for several"),
+        ap.add_argument("--json", help="also write the claims as JSON"),
+        ap.add_argument("--small-parts", action="store_true", help="also look for thin or small things (screws); noisier on cluttered scenes"),
+        ap.add_argument("--objects", action="store_true", help=OBJECTS_HELP + " (the model must be taught with --objects)"),
+        ap.add_argument("--tracker", choices=("sam2", "sam3"), default=None,
+                        help="object tracker override for --objects (defaults to the tracker used in teach)")))
+    args = ap.parse_args(argv)
+    for f in (args.out, args.json):
+        if f:
+            Path(f).parent.mkdir(parents=True, exist_ok=True)
+    model = load(args.model)
+    fps, cam = model["meta"].get("fps", args.fps), model["meta"].get("cam", args.cam)
+    runs = expand_runs(args.runs, args.episodes)
+    mm = _mask(args)
+    out, single = Path(args.out), len(runs) == 1
+    results, ref_frames = [], {}
+    tm, tref = model["meta"].get("timing"), None
+    if tm:                                                          # learnt timing + mid-run profile (see teach)
+        from . import profile
+        from .core import check_floor, compare, fingerprints
+        try:
+            fa_t = load_run(tm["ref"], fps=fps, cam=cam)
+            pp = Path(args.model).with_name(tm["profile"])
+            tref = (fa_t, fingerprints(fa_t), profile.load(pp) if pp.exists() else None)
+        except Exception as exc:
+            print(f"(timing check off: timing reference {tm['ref']} could not be loaded: {exc})", flush=True)
+    for i, r in enumerate(runs, 1):
+        res = floor_items = obj_info = None
+        notes = []
+        try:
+            fb = load_run(r, fps=fps, cam=cam)
+            s = run_state(fb, fps=fps, cam=cam, mask_model=mm, fine=args.small_parts, spec=r)
+            claims = check(model, s, small_parts=args.small_parts)
+            info = ""
+            if tref:
+                fa_t, A_fp, prof = tref
+                B_fp = fingerprints(fb)
+                res = compare(A_fp, B_fp, fps=fps, fp="global", alike=tm.get("alike"), spatial=False)
+                # res["items"] (MORE TIME / LESS TIME / SKIPPED / ENDS EARLY against the timing reference) stay in the
+                # video report and are printed as information; only what is learnt from all good runs becomes a claim.
+                act = (res["trim_b"][1] - res["trim_b"][0]) / fps
+                lo, hi = min(tm["active"]), max(tm["active"])
+                slow_bar, fast_bar = tm.get("slow_bar", hi), tm.get("fast_bar", lo)
+                info = f"active {act:.1f} s (good runs {lo:.1f}-{hi:.1f} s)"
+                # A part can only be "slow" when the whole run is slower than good runs allow; inside a normal-length
+                # run a stretched part is a different order or the alignment, not slowness.
+                floor_items = check_floor(res, tm) if act > slow_bar else []
+                if act > slow_bar:
+                    claims.append(dict(kind="SLOWER", box=None, text=f"active {act:.1f} s: slower than every good run "
+                                       f"({lo:.1f}-{hi:.1f} s)", evidence=f"bar {slow_bar:.1f} s, learnt leave-one-out"))
+                elif act < fast_bar:
+                    claims.append(dict(kind="FASTER", box=None, text=f"active {act:.1f} s: faster than every good run "
+                                       f"({lo:.1f}-{hi:.1f} s)", evidence=f"bar {fast_bar:.1f} s, learnt leave-one-out"))
+                # Before B first looks like the reference as well as good runs do, its frames do not line up yet.
+                ok = np.flatnonzero(np.array(res["cost"]) < tm.get("alike", np.inf))
+                b_start = res["path"][ok[0]][1] if len(ok) else 0
+                if b_start > 0:
+                    info += f"; B's first {b_start / fps:.1f} s do not line up with the reference (left out)"
+                if prof is not None:
+                    res["spatial"] = profile.check(prof, A_fp, B_fp, res)
+                    sp = res["spatial"]["items"]
+                    unusual = group_unusual([x for x in sp if x["kind"] == "UNUSUAL" and x["b"][1] >= b_start
+                                              and in_workspace(model, x["box"])])
+                    for c in claims:                # an end-state claim takes the time its spot first looked unusual
+                        g = next((g for g in unusual if c["kind"] in ("UNEXPECTED", "WRONG TARGET", "WRONG STATE", "WRONG SPOT")
+                                  and _touch(g["box"], c["box"])), None)
+                        if g:
+                            c["from_b"] = int(g["b"][0])
+                            c["text"] += f" (unusual here from B {(g['b'][0] + res['trim_b'][0]) / fps:.1f} s)"
+                            unusual.remove(g)
+                    sb = res["trim_b"][0]
+                    ch = _changed(s)
+                    for g in unusual:                  # name every separate moment, not one long misleading range
+                        t = lambda f: f"{(f + sb) / fps:.1f}"
+                        when = ", ".join(t(a) if a == b else f"{t(a)}-{t(b)}" for a, b in g["spans"])
+                        g["info"] = not lasting(ch, g["box"])
+                        g["detail"] = (f"unusual at B {when} s ({where(g['box'])}): up to {g['score']:.1f}x what "
+                                       f"normal runs reach there" + ("; nothing lasting there afterwards" if g["info"] else ""))
+                    res["spatial_items"] = unusual + [x for x in sp if x["kind"] != "UNUSUAL"]
+                shown, _ = R.summary(res, 1.0, floor_items)
+                claims += [dict(kind=it["kind"], text=it["text"], box=it.get("box"), evidence="learnt from the good runs")
+                           for it in shown if it["kind"] in ("SLOW STEP", "UNUSUAL") and not it.get("info")]
+                notes = [dict(kind=it["kind"], text=it["text"], box=it.get("box"), type="info", evidence="no lasting change")
+                         for it in shown if it["kind"] == "UNUSUAL" and it.get("info")]
+                timing_info = [it for it in shown if it["kind"] in ("MORE TIME", "LESS TIME", "SKIPPED", "ENDS EARLY")]
+            if args.objects and model["meta"].get("objects"):        # what happened to every object (SAM 2.1 / SAM 3)
+                from . import objlog
+                trk = args.tracker or model["meta"].get("tracker", "sam2")
+                zones = model["zones"].astype(bool)
+                zone_fail_kinds = ("INCOMPLETE", "WRONG TARGET", "WRONG LAYOUT", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY")
+                zone_failed = {z for z in range(len(zones)) if any(
+                    c.get("box") and objlog._in_zone(c["box"], zones[z], dilate=1)
+                    for c in claims if c["kind"] in zone_fail_kinds
+                )}
+                log = objlog.run_log(fb, s, s["arm_end"], fps, tracker=trk)
+                oc = objlog.check_objects(model["meta"]["objects"], log, zones=zones, zone_failed=zone_failed)
+                obj_info = objlog.summary(log)
+                for c in oc:
+                    if c.get("frame") is not None:                   # shown from that moment in the video report
+                        c["from_b"] = max(0, c["frame"] - (res["trim_b"][0] if res else 0))
+                claims += oc
+            for c in claims:
+                c["type"] = "failure" if c["kind"] in END_KINDS else "difference"
+            fails = [c for c in claims if c["type"] == "failure"]
+            print(f"[{i}/{len(runs)}] {r}: " + (f"FAILED ({len(fails)})" if fails else "OK")
+                  + (f", {len(claims) - len(fails)} difference(s)" if len(claims) > len(fails) else "")
+                  + (f" | {info}" if info else ""), flush=True)
+            for c in sorted(claims, key=lambda c: c["type"] != "failure"):
+                print(f"    {c['kind']:10s} {c['text']}  [{c['evidence']}]")
+            for it in (notes if tref else []):
+                print(f"    info {it['kind']:10s} {it['text']}")
+            for it in (timing_info if tref else []):
+                print(f"    info {it['kind']:10s} {it['text']}  [against the timing reference, one good run]")
+        except Exception as exc:                                    # one bad video must not stop the batch
+            results.append(dict(name=r, claims=[dict(kind="ERROR", type="error", text=str(exc), box=[0, 0, 0, 0],
+                                                     evidence="")], end_img=None))
+            print(f"[{i}/{len(runs)}] {r}: ERROR {exc}", flush=True)
+            continue
+        href, ref = None, (tm["ref"] if tref else pick_ref(model, s))
+        try:                                                        # the video report needs the good run's video
+            vid = out if single else out.with_name(f"{out.stem}_{i:02d}_{_slug(r)}.html")
+            end_claims = [c for c in claims if c["kind"] in END_KINDS or c["kind"] == "ALREADY DONE"]
+            if tref:
+                write_video_report(model, ref, r, tref[0], fb, end_claims, vid, fps=fps, res=res,
+                                   floor_items=floor_items, ref_note=f"timing reference; {info}")
+            else:
+                if ref not in ref_frames:
+                    ref_frames = {ref: load_run(ref, fps=fps, cam=cam)}     # keep one reference video in memory
+                write_video_report(model, ref, r, ref_frames[ref], fb, end_claims, vid, fps=fps)
+            href = vid.name
+        except Exception as exc:
+            print(f"    (no video report: good run {ref} could not be loaded: {exc})", flush=True)
+        results.append(dict(name=r, claims=claims, notes=notes, end_img=s["end_img"], href=href, objects=obj_info))
+    if not single or not results[0].get("href"):
+        write_report(model, results, out)                          # summary page (or the picture-only fallback)
+    failed = lambda r: any(c.get("type") in ("failure", "error") for c in r["claims"])
+    if args.json:
+        Path(args.json).write_text(json.dumps([dict(run=r["name"], failed=failed(r), claims=r["claims"] + r.get("notes", []),
+                                                    **({"objects": r["objects"]} if r.get("objects") else {}))
+                                               for r in results], indent=1), encoding="utf-8")
+    n_bad = sum(1 for r in results if failed(r))
+    n_diff = sum(1 for r in results if r["claims"] and not failed(r))
+    print(f"checked {len(results)} run(s): {n_bad} failed, {n_diff} only differ from the good runs - report {out}")
+    return 1 if n_bad else 0
+
+
+def task_text(spec):
+    """The LeRobot task sentence of a run, if its dataset has one (meta/tasks.jsonl or tasks.parquet)."""
+    p = Path(str(spec).split("#")[0]).resolve()
+    for root in [p] + list(p.parents)[:5]:
+        f = root / "meta" / "tasks.jsonl"
+        if f.exists():
+            try:
+                return json.loads(f.read_text(encoding="utf-8").splitlines()[0]).get("task", "")
+            except (ValueError, IndexError):
+                return ""
+    return ""

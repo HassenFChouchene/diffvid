@@ -1,0 +1,265 @@
+"""Teach / check on synthetic runs (no video, no model): regions, UNEXPECTED, INCOMPLETE, WRONG TARGET, quiet good run."""
+import numpy as np
+
+from rollout_diff import teach as T
+from rollout_diff.world.config import G
+
+D = 16
+rng = np.random.default_rng(0)
+unit = lambda v: (v / np.linalg.norm(v)).astype(np.float32)
+TABLE, BOX1, BOX2 = unit(rng.normal(size=D)), unit(rng.normal(size=D)), unit(rng.normal(size=D))
+APPLE, CORN = unit(rng.normal(size=D)), unit(rng.normal(size=D))
+Z1, Z2 = (slice(4, 12), slice(2, 10)), (slice(4, 12), slice(22, 30))     # two boxes (rows, cols)
+
+
+def scene():
+    F = np.tile(TABLE, (G, G, 1)).astype(np.float32)
+    F[Z1], F[Z2] = BOX1, BOX2
+    return F
+
+
+def run(items, placed):
+    """items: [(kind_vec, (r, c))] start spots; placed: [(kind_vec, zone_slices or (r, c))] end spots."""
+    S, E = scene(), scene()
+    for v, (r, c) in items:
+        S[r:r + 3, c:c + 3] = v
+    for v, where in placed:
+        if isinstance(where[0], slice):
+            r, c = where[0].start + 2 + rng.integers(0, 3), where[1].start + 2 + rng.integers(0, 3)
+        else:
+            r, c = where
+        E[r:r + 3, c:c + 3] = v
+    change = 1.0 - (S * E).sum(-1)
+    img = np.full((64, 64, 3), 180, np.uint8)
+    ones = np.ones((G, G), bool)
+    return dict(S=S, E=E, valid_s=ones, valid_e=ones, change=change.astype(np.float32), start_img=img, end_img=img)
+
+
+def good():
+    spots = [(int(rng.integers(18, 26)), int(rng.integers(10, 20))) for _ in range(2)]
+    return run([(APPLE, spots[0]), (CORN, spots[1])], [(APPLE, Z1), (CORN, Z2)])
+
+
+def test_teach_then_check_finds_each_kind_and_stays_quiet_on_good():
+    model = T.teach([good() for _ in range(5)], log=None)
+    assert len(model["meta"]["zones"]) == 2
+    assert T.check(model, good()) == []
+
+    left = run([(APPLE, (20, 12)), (CORN, (22, 16))], [(APPLE, Z1), (CORN, (22, 16))])   # corn never moved
+    kinds = [c["kind"] for c in T.check(model, left)]
+    assert "UNEXPECTED" in kinds and "INCOMPLETE" in kinds
+
+    swapped = run([(APPLE, (20, 12)), (CORN, (22, 16))], [(CORN, Z1), (APPLE, Z2)])
+    claims = T.check(model, swapped)
+    assert sum(c["kind"] == "WRONG TARGET" for c in claims) == 2
+
+
+def test_save_load_roundtrip(tmp_path):
+    model = T.teach([good() for _ in range(3)], log=None)
+    model["preview"] = np.zeros((32, 32, 3), np.uint8)
+    p = tmp_path / "m.teach"
+    T.save(model, p)
+    m2 = T.load(p)
+    assert p.exists() and m2["meta"]["n_runs"] == 3 and m2["zones"].shape == model["zones"].shape
+
+
+def test_group_unusual_merges_moments_at_one_spot():
+    it = lambda b0, b1, box, sc: dict(kind="UNUSUAL", a=[b0, b1], b=[b0, b1], step=b0, end_step=b1, peak_step=b0,
+                                       score=sc, box=box, frames=b1 - b0 + 1)
+    screw = [0.69, 0.88, 0.75, 0.94]
+    items = [it(210, 212, screw, 1.0), it(215, 220, [0.63, 0.88, 0.69, 0.94], 1.8), it(400, 410, screw, 1.5),
+             it(17, 45, [0.88, 0.25, 1.0, 0.38], 1.9)]
+    g = T.group_unusual(items)
+    assert len(g) == 2
+    spot = next(x for x in g if x["moments"] == 3)
+    assert spot["b"] == [210, 410] and spot["score"] == 1.8
+
+
+def test_lasting_only_where_the_end_picture_changed():
+    changed = np.zeros((G, G), bool)
+    changed[20:23, 5:8] = True                                    # a thing dropped here stays
+    assert T.lasting(changed, [5 / G, 20 / G, 8 / G, 23 / G])    # on it
+    assert T.lasting(changed, [9 / G, 20 / G, 10 / G, 21 / G])   # within +-WIN cells
+    assert not T.lasting(changed, [0.8, 0.1, 0.9, 0.2])           # a reflection far away: nothing lasting
+
+
+def test_video_report_badge_matches_check_failure_verdict(tmp_path):
+    """Passing check runs with UNUSUAL/info items must show PASS, not FAIL, in the video report."""
+    model = T.teach([good() for _ in range(3)], log=None)
+    fa = np.full((12, 64, 64, 3), 120, np.uint8)
+    fb = fa.copy()
+    path = [(i, i) for i in range(12)]
+    res = dict(
+        path=path, hunks=[], trim_a=(0, 12), trim_b=(0, 12), len_a=12, len_b=12, fps=10, fp="global",
+        items=[dict(kind="MORE TIME", a=[2, 2], b=[2, 11], frames=12, slower=0, extra=12)],
+        spatial_items=[dict(kind="UNUSUAL", a=[5, 6], b=[5, 6], step=5, end_step=6, peak_step=5,
+                            score=1.5, box=[0.1, 0.1, 0.3, 0.3], frames=2, info=False)],
+    )
+    out_pass = tmp_path / "pass.html"
+    T.write_video_report(model, "ref.mp4", "b.mp4", fa, fb, [], out_pass, fps=10, res=dict(res))
+    assert '<span class="verdict pass">PASS</span>' in out_pass.read_text(encoding="utf-8")
+
+    out_fail = tmp_path / "fail.html"
+    fail_claim = dict(kind="UNEXPECTED", box=[0.1, 0.1, 0.3, 0.3], text="unexpected", evidence="test")
+    T.write_video_report(model, "ref.mp4", "b.mp4", fa, fb, [fail_claim], out_fail, fps=10, res=dict(res))
+    assert '<span class="verdict fail">FAIL</span>' in out_fail.read_text(encoding="utf-8")
+
+
+def test_wrong_layout_is_not_drawn_as_box(tmp_path):
+    """WRONG LAYOUT stays a failure claim in the list, without drawing a giant full-region box over images/videos."""
+    model = T.teach([good() for _ in range(3)], log=None)
+    img = np.full((64, 64, 3), 120, np.uint8)
+    zl = dict(kind="WRONG LAYOUT", box=[0.2, 0.2, 0.8, 0.8], text="region 1 layout", evidence="0.20 vs 0.15")
+    assert np.array_equal(T.draw(img, [zl]), T.draw(img, []))
+
+    fa = np.full((12, 64, 64, 3), 120, np.uint8)
+    fb = fa.copy()
+    res = dict(path=[(i, i) for i in range(12)], hunks=[], trim_a=(0, 12), trim_b=(0, 12),
+               len_a=12, len_b=12, fps=10, fp="global", items=[], spatial_items=[])
+    out = tmp_path / "zl.html"
+    T.write_video_report(model, "ref.mp4", "b.mp4", fa, fb, [zl], out, fps=10, res=res)
+    txt = out.read_text(encoding="utf-8")
+    assert '<span class="verdict fail">FAIL</span>' in txt
+    assert '"kind": "WRONG LAYOUT"' in txt and '"box": null' in txt
+
+
+def test_self_bg_handles_dark_lighting_without_erasing_objects():
+    """Cross-session lighting drop on a bare mat should pass, while a leftover bright/colored object still fails."""
+    rng2 = np.random.default_rng(7)
+    u = lambda: unit(rng2.normal(size=D))
+    MAT_BRIGHT, MAT_DARK, TOWEL, RED_OBJ = u(), u(), u(), u()
+
+    def make_fold(mat_rgb, mat_vec, cleared=True, red_spot=False):
+        S = np.tile(mat_vec, (G, G, 1)).astype(np.float32)
+        E = np.tile(mat_vec, (G, G, 1)).astype(np.float32)
+        # Towel occupies top-right [4:14, 16:28] at start; in good runs it clears to bare mat at end
+        S[4:14, 16:28] = TOWEL
+        if not cleared:
+            E[4:14, 16:28] = TOWEL
+        # Add subtle static border so image has contrast > 5
+        img_s = np.full((64, 64, 3), mat_rgb, np.uint8)
+        img_s[:, :8] = (20, 20, 20)
+        img_e = img_s.copy()
+        img_s[8:28, 32:56] = (240, 240, 240)
+        if not cleared:
+            img_e[8:28, 32:56] = (240, 240, 240)
+        if red_spot:
+            E[18:24, 10:16] = RED_OBJ
+            S[18:24, 10:16] = RED_OBJ
+            img_e[36:48, 20:32] = (220, 40, 40)
+            img_s[36:48, 20:32] = (220, 40, 40)
+        change = (1.0 - (S * E).sum(-1)).astype(np.float32)
+        ones = np.ones((G, G), bool)
+        reach = np.zeros((G, G), bool)
+        reach[:, 9:] = True  # workspace covers the desk mat, excluding the sharp static border at x=4 (+-WIN)
+        return dict(S=S, E=E, valid_s=ones, valid_e=ones, change=change, reach=reach, start_img=img_s, end_img=img_e)
+
+    # Teach on 4 bright-room demos (mat RGB ~185)
+    model = T.teach([make_fold((185, 185, 185), MAT_BRIGHT, cleared=True) for _ in range(4)], log=None)
+    assert "self_bg_anc" in model
+
+    # 1) Dark-room clean fold (mat RGB ~90, shifted DINOv2 vector MAT_DARK) -> self-bg recognises bare mat -> OK!
+    dark_good = make_fold((90, 90, 90), MAT_DARK, cleared=True)
+    assert T.check(model, dark_good) == []
+
+    # 2) Dark-room failed fold (white towel still unfolded at top-right) -> STILL FAILS!
+    dark_fail = make_fold((90, 90, 90), MAT_DARK, cleared=False)
+    assert len(T.check(model, dark_fail)) > 0
+
+    # 3) Dark-room run with a forgotten red object on the bare mat -> STILL CAUGHT!
+    dark_red = make_fold((90, 90, 90), MAT_DARK, cleared=True, red_spot=True)
+    assert any(c["kind"] == "UNEXPECTED" for c in T.check(model, dark_red))
+
+
+def test_already_done_region_demotes_to_amber_difference(tmp_path):
+    """A run that started already in the goal state (and ends matching good runs) gets amber ALREADY DONE, not FAIL."""
+    rng3 = np.random.default_rng(11)
+    u = lambda: unit(rng3.normal(size=D))
+    MAT, TOWEL = u(), u()
+    ones = np.ones((G, G), bool)
+    img = np.full((64, 64, 3), 180, np.uint8)
+
+    def mk(start_folded=False, end_folded=True):
+        S = np.tile(MAT, (G, G, 1)).astype(np.float32)
+        E = np.tile(MAT, (G, G, 1)).astype(np.float32)
+        if not start_folded:
+            S[4:14, 16:28] = TOWEL
+        if not end_folded:
+            E[4:14, 16:28] = TOWEL
+        # Add mild jitter to end in good runs so var_e > var_s forms a zone on [4:14, 16:28]
+        if end_folded:
+            E[4:14, 16:28] = unit(MAT + 0.05 * rng3.normal(size=D))
+        ch = (1.0 - (S * E).sum(-1)).astype(np.float32)
+        return dict(S=S, E=E, valid_s=ones, valid_e=ones, change=ch, start_img=img, end_img=img)
+
+    model = T.teach([mk(False, True) for _ in range(4)], log=None)
+    assert len(model["meta"]["zones"]) == 1
+
+    # Already folded at start AND folded at end -> ALREADY DONE (difference), NOT INCOMPLETE (failure)
+    cl_done = T.check(model, mk(True, True))
+    assert [c["kind"] for c in cl_done] == ["ALREADY DONE"]
+    assert cl_done[0]["type"] == "difference" and cl_done[0]["box"] is None
+
+    # Video report for ALREADY DONE must show PASS, not FAIL
+    fa = np.full((12, 64, 64, 3), 120, np.uint8)
+    res = dict(path=[(i, i) for i in range(12)], hunks=[], trim_a=(0, 12), trim_b=(0, 12),
+               len_a=12, len_b=12, fps=10, fp="global", items=[], spatial_items=[])
+    out = tmp_path / "already_done.html"
+    T.write_video_report(model, "ref.mp4", "b.mp4", fa, fa.copy(), cl_done, out, fps=10, res=res)
+    txt = out.read_text(encoding="utf-8")
+    assert '<span class="verdict pass">PASS</span>' in txt and '"kind": "ALREADY DONE"' in txt
+
+    # Unfolded at start AND still unfolded at end -> STILL red INCOMPLETE (failure)!
+    cl_fail = T.check(model, mk(False, False))
+    assert any(c["kind"] == "INCOMPLETE" for c in cl_fail)
+
+
+def test_occluded_region_does_not_false_trigger_incomplete():
+    """When the robot arm masks most of a region at the end frame, INCOMPLETE must not fire."""
+    model = T.teach([good() for _ in range(5)], log=None)
+    st = good()
+    # Mask out Z1 at the end (simulating arm parked over plate/bin at final frame)
+    st["valid_e"] = st["valid_e"].copy()
+    st["valid_e"][Z1] = False
+    cl = T.check(model, st)
+    assert not any(c["kind"] == "INCOMPLETE" for c in cl)
+
+
+def test_two_scale_wrong_layout_tolerates_pile_order_but_catches_wrong_item():
+    """Mild 4x4 pile reshuffle of the SAME items in a bin passes (content k=1 unchanged),
+    while a wrong item inside the bin shifts k=1 content and fails WRONG LAYOUT."""
+    rng4 = np.random.default_rng(42)
+    u = lambda: unit(rng4.normal(size=D))
+    BIN, V1, V2, WRONG = u(), u(), u(), u()
+    ones = np.ones((G, G), bool)
+    img = np.full((64, 64, 3), 180, np.uint8)
+
+    def make_bin(spots):
+        S = np.tile(TABLE, (G, G, 1)).astype(np.float32)
+        E = np.tile(TABLE, (G, G, 1)).astype(np.float32)
+        S[4:16, 4:16] = BIN
+        E[4:16, 4:16] = BIN
+        for vec, r, c in spots:
+            E[r:r + 3, c:c + 3] = unit(vec + 0.03 * rng4.normal(size=D))
+        ch = (1.0 - (S * E).sum(-1)).astype(np.float32)
+        return dict(S=S, E=E, valid_s=ones, valid_e=ones, change=ch, start_img=img, end_img=img)
+
+    # 4 teach runs with V1 and V2 in slightly varying bin positions (pile jitter)
+    teach_runs = [
+        make_bin([(V1, 5, 5), (V2, 10, 10)]),
+        make_bin([(V1, 5, 6), (V2, 10, 9)]),
+        make_bin([(V1, 6, 5), (V2, 9, 10)]),
+        make_bin([(V1, 6, 6), (V2, 9, 9)]),
+    ]
+    model = T.teach(teach_runs, log=None)
+    assert "zone_contents" in model
+
+    # 1) Same items V1 and V2 shifted slightly inside the bin -> k=1 content identical -> NO WRONG LAYOUT!
+    rearranged = make_bin([(V1, 5, 7), (V2, 11, 10)])
+    cl_same = T.check(model, rearranged)
+    assert not any(c["kind"] == "WRONG LAYOUT" for c in cl_same)
+
+    # 2) Wrong item replaces V2 in the bin -> k=1 content jumps -> WRONG LAYOUT fires!
+    wrong_item = make_bin([(V1, 5, 5), (WRONG, 10, 10)])
+    cl_bad = T.check(model, wrong_item)
+    assert any(c["kind"] == "WRONG LAYOUT" for c in cl_bad)

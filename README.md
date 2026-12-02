@@ -107,7 +107,9 @@ rollout-diff good.mp4 new.mp4 --world-diff --video diff.mp4
 
 # batch checkpoint dashboard: compare a reference or whole folder/dataset at once
 rollout-diff batch good.mp4 eval_runs/ --world-diff --out dashboard/
-rollout-diff batch ckpt10k/ ckpt20k/ --episodes 0-19 --out dashboard/ --markdown pr_summary.md
+rollout-diff batch ckpt10k/ ckpt20k/ --episodes 0-19 --pair start --out dashboard/ --markdown pr_summary.md
+# --pair start: each B run is compared with the A run that started most alike; B runs no A run starts like are skipped
+# CI gate on learnt step timing: rollout-diff batch good.mp4 eval_runs/ --floor floor.json --reports diff --out dashboard/
 ```
 
 **Or use the 3-line Python API:**
@@ -127,6 +129,59 @@ If the two runs start from different layouts (frame 0 differs), rollout-diff aut
 The HTML report shows both runs side by side, in sync, with a timeline and a heatmap of every difference:
 
 ![HTML report](docs/report.png)
+
+## Teach once, check every run
+
+When start layouts differ from run to run (household tasks, bin sorting, stacking, cloth folding), comparing two videos pixel by pixel misses things.
+`teach` learns the task from a few good runs (4–6; the training demos of a LeRobot dataset work), and `check`
+then tests any new rollout against what good runs achieve: no VLM, no per-task rules, no word lists, **100% Apache-2.0**.
+
+```bash
+# 1) Teach once from good runs (writes my_task.teach + visual summary my_task.teach.html)
+rollout-diff teach good_runs/ --out my_task.teach
+
+# 2) Check any run, folder, or LeRobot dataset -> PASS / FAIL verdict + synced video HTML reports
+rollout-diff check my_task.teach eval_runs/ --out check.html --json check.json
+
+# Optional: add per-object SAM 2.1 tracking (--objects) to catch wrong-bin swaps, still-held, tipped, or dropped items
+rollout-diff teach good_runs/ --objects --out my_task.teach
+rollout-diff check my_task.teach eval_runs/ --objects --out check.html
+```
+
+It learns **task regions** (places that change in most good runs), the **normal end state** around every spot (with automatic within-frame background matching for cross-session lighting shifts), **two-scale region arrangement** (`4×4` spatial layout + `1×1` order-invariant content so random bin-pile orders don't false-alarm), and **which items belong in which region**; every threshold is calibrated leave-one-out over the good runs. With 4+ good runs it also learns normal active time (`SLOWER` / `FASTER`, `SLOW STEP`) and mid-run look (`UNUSUAL`).
+
+A check cleanly separates **failure claims** (red `FAIL`, exit code 1) from **differences** (amber info, `PASS`):
+
+| Failure claim | Meaning |
+| :--- | :--- |
+| `UNEXPECTED` | something unexpected remains at the end outside the task regions (unchanged from start or appeared mid-run) |
+| `INCOMPLETE` | a visible task region changed much less from start to end than in every good run *(demoted to amber `ALREADY DONE` if the run started already in the goal state)* |
+| `WRONG TARGET` | an item ended in the wrong task region (looks like what good runs leave in another region, or tracked there with `--objects`) |
+| `WRONG STATE` | a spot inside a task region looks unlike every good run's end (wrong pose, state, or shape) |
+| `WRONG LAYOUT` | a task region's overall end arrangement or order-invariant content is unlike every good run's |
+| `NOT PLACED` · `DROPPED` · `STILL HELD` · `WRONG POSE` · `NOT MOVED` · `EXTRA` | optional per-object SAM 2.1 tracking claims (`--objects`); mild shifts and slight tilts report as amber `SLIGHT SHIFT` / `POSE DIFF` differences instead of failing |
+
+### 9-task benchmark (100% Apache-2.0, no custom weights)
+
+Scored with **one single setting across all 9 tasks** (`experiments/check_eval.py`, measured on an NVIDIA L4 GPU; 7 main tasks + 2 unseen blind LeRobot datasets `blind_kapla` & `blind_glasses`, zero tuning on blind tasks):
+
+| Task | Fails caught | Unseen good false alarms | Labelled faults localized | False failure claims | Speed (`s / video`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Dish tidy-up (`BotFails`) | **10 / 10** | **0 / 5** | **9 / 10** | 3 | 11.3 s |
+| Set the table (`BotFails`) | **7 / 9** | **0 / 5** | **9 / 14** | 1 | 6.9 s |
+| Fruit & veg sorting *(dev)* | **12 / 15** | **0 / 5** | **17 / 28** | 1 | 6.7 s |
+| Groceries sorting *(dev)* | **4 / 5** | **0 / 5** | **6 / 8** | 1 | 9.8 s |
+| Spinning table *(dev)* | **3 / 3** | **0 / 2** | **4 / 4** | **0** | 5.2 s |
+| Stacking cups (ACT + Diffusion) | **11 / 13** | 1 / 12 | — | 1 | 5.3 s |
+| Industrial screws sorting | **7 / 10** | 2 / 2 | 5 / 9 | 5 | 8.4 s |
+| **Main 7 total** | **54 / 65 (83.1%)** | **3 / 36 (8.3%)** | **50 / 73 (68.5%)** | **12** | **7.7 s avg** |
+| **Blind: Kapla tower** *(unseen)* | **6 / 7** | **0 / 4** | — | **0** | 9.8 s |
+| **Blind: Piling glasses** *(unseen)* | **7 / 8** | **0 / 6** | — | **0** | 4.4 s |
+| **Blind 2 total** | **13 / 15 (86.7%)** | **0 / 10 (0.0%)** | — | **0** | **7.1 s avg** |
+
+* **Zero false alarms on 7 of 9 tasks** (including **`0 / 10`** across both unseen blind tasks) with **no custom weights** and **no VLM** (`22m 34s` total across all 9 tasks on L4).
+* **Optional `--objects` mode (SAM 2.1 object tracking, all 9 tasks on L4):** lifts recall to **`58 / 65 (89.2%)`** main fails (`cups` `13/13`, `veg` `14/15`, `53 / 73` faults) and **`14 / 15 (93.3%)`** blind fails (`blind_glasses` `8/8`, `1 / 10` blind FP) in `1h 33m 10s` (~31 s/video), at the cost of higher good-run false alarms on cluttered dual-arm scenes (`12 / 36` main FP, driven by `dish` `4/5` and `groceries` `3/5`). Use **default mode** for fast, low-FP CI gating and **`--objects`** when investigating subtle `STILL HELD`, `WRONG TARGET`, or `DROPPED` failures.
+* Still weak on tiny sub-patch objects like 10 px silver screws (`--small-parts` helps on plain backgrounds) and closely adjacent same-silhouette swaps. Tried and switched off after scoring: monocular depth (Depth Anything V2 Small) flagged 16 / 22 good runs.
 
 ## How it works
 
@@ -231,20 +286,22 @@ A person's timing varies by about ±0.15 s per second of task, and some good run
 
 | Option | What it does |
 | :--- | :--- |
-| `--world-diff` | compare what each run changed in the world (needs `pip install -e ".[world]"`) |
-| `--channels` | enable 32 × 32 robot-free `OBJECT DIFF` and LeRobot joint-state `ARM DIFF` (automatic with `--mask-model`; disable with `--no-channels`) |
+| `teach GOOD… --out task.teach [--objects]` | learn task regions, normal end state, timing, and (with `--objects`) SAM 2.1 object trajectories from 4+ good runs |
+| `check task.teach RUNS… --out check.html [--objects] [--small-parts]` | check any run, folder, or LeRobot dataset against a taught model with PASS / FAIL verdicts, synced video reports, and `--json` |
+| `--world-diff` | compare what two runs changed in the world (needs `pip install "rollout-diff[world]"`) |
+| `--channels` | enable 32 × 32 robot-free `OBJECT DIFF` and LeRobot joint-state `ARM DIFF` (disable with `--no-channels`) |
 | `--track` | enrich `OBJECT DIFF` items with **LocoTrack-S** (Apache-2.0, 33 MB) point trajectories & HTML motion arrows (`pip install "rollout-diff[track]"`) |
 | `--arm-diff` | opt into experimental video-only visual `ARM DIFF` (for arm-only tasks without joint data) |
-| `--also GOOD …` | more good runs: suppresses normal variation, prevents start-shift cancellation on cleared tables, and enables safe stuck-arm home-pose consensus (`--world-diff`, `--channels`, `--mask-model`) |
+| `--also GOOD …` | more good runs: suppresses normal variation, prevents start-shift cancellation on cleared tables, and enables safe stuck-arm home-pose consensus (`--world-diff`, `--channels`) |
 | `--cam NAME` | camera of a LeRobot dataset (`side`, `top`, …) |
 | `--fp global\|residual` | timing fingerprint; `residual` when the robot is small in the picture |
 | `--min SECONDS` | hide timing items shorter than this (default 1 s) |
 | `--object NAME --target NAME` | name the object and where it should end (Grounding DINO) |
 | `calibrate … --out floor.json`, then `--floor floor.json` | learn how long every step normally takes from good runs; then a PASS / FAIL verdict and exit code for automatic tests |
-| `batch A B --out dir/ [--episodes 0-9 --markdown pr.md]` | compare a whole folder or LeRobot dataset at once and write an interactive checkpoint `index.html` dashboard + PR-ready Markdown table + `summary.json` |
+| `batch A B --out dir/ [--episodes 0-9 --markdown pr.md]` | compare a whole folder or LeRobot dataset at once and write an interactive checkpoint `index.html` dashboard (with a plain-words conclusion) + PR-ready Markdown table + `summary.json`; `--pair start` pairs runs by start scene, `--floor floor.json` adds the learnt step-timing PASS/FAIL, `--reports diff` writes episode reports only where something differs |
 | `--out report.html`, `--video diff.mp4\|.gif`, `--json diff.json` | interactive HTML report, shareable synced side-by-side clip, machine-readable items |
 
-By default rollout-diff only **lists differences**. A PASS / FAIL verdict and exit code come with `--floor`, `--object` or `--check`.
+By default pairwise diff only **lists differences**. A PASS / FAIL verdict and exit code come with `check`, `--floor`, or `--object`.
 
 ## Limits
 
@@ -262,13 +319,15 @@ By default rollout-diff only **lists differences**. A PASS / FAIL verdict and ex
 - [x] Multi-spot onset-split `END DIFF`, 32 × 32 `OBJECT DIFF` channel, LeRobot joint-state `ARM DIFF`, false-item cuts & blind same-scene benchmark (0.2.1)
 - [x] One-command Hugging Face Hub LeRobot support (v2.x & v3.0), automatic start-scene warning, PyPI / CI / Colab notebook & Gradio Space app (0.3.0)
 - [x] Batch checkpoint dashboard (`rollout-diff batch` → `index.html`, PR-ready `summary.md`, `summary.json`) and LocoTrack-S Apache-2.0 object tracking (`--track`)
-- [ ] Trained A-vs-B comparison head on same-scene pairs (only if it beats the hand-set bars blind)
-- [ ] Faster robot cut-out (one pass for all frames)
+- [x] **`teach` / `check` v1.0.0**: task-agnostic end-state checks, two-scale layout verification, cross-session lighting self-background matching, `ALREADY DONE` detection, and ROI-aware SAM 2.1 object tracking (`--objects`) — benchmarked across 9 tasks (including 2 unseen blind datasets with 0% false alarms)
 
 ## Repository
 
 ```text
 rollout_diff/          the package
+  teach.py             teach-once / check-every-run end-state, timing, layout, and lighting engine
+  objlog.py            ROI-aware SAM 2.1 per-object trajectory tracking & failure checks (--objects)
+  robot_mask.py        built-in Apache-2.0 Grounding DINO + SAM 2.1 robot-arm cut-out
   core.py              reading runs, fingerprints, dynamic time warping, onset-split spatial diff, start-scene check, calibration
   hub.py               local and Hugging Face Hub LeRobot episode loader (v2.x and v3.0, selective download)
   object_diff.py       32 × 32 robot-free start/end object-level diff (OBJECT DIFF) and channel merge
@@ -281,13 +340,12 @@ rollout_diff/          the package
                        changes, match (one-to-one pairing), compare, track (SAM 2.1, report items)
   world_diff.py        the world diff's public functions in one import
   objects.py           object check (--object)
+  explain.py           optional local VLM explanation helper (--explain)
   report.py, cli.py    HTML report, command line
 space/                 Gradio web app ready for Hugging Face Spaces (pre-computed examples + 30 s upload cap)
 examples/              rollout_diff_colab.ipynb (Open in Colab) and make_demo_gif.py
-tests/                 python -m pytest tests  (55 fast CPU tests; no GPU or model download needed)
-examples/              make_demo_gif.py: the animations in this README (--world-diff for the world diff)
-experiments/           the scripts behind the timing results
-docs/PLAN.md           development log of the timing diff
+tests/                 python -m pytest tests/  (fast CPU unit tests; no GPU or model download needed)
+experiments/           benchmark scripts (check_eval.py, teach_eval.py, world_bench.py)
 ```
 
 ## Data and licences

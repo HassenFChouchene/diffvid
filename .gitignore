@@ -2,7 +2,12 @@
 data/
 out/
 __pycache__/
+.pytest_cache/
+.claude-flow/
 *.egg-info/
 *.pt
+*.zip
+examples_*.jpg
+research_notes/
 build/
 dist/

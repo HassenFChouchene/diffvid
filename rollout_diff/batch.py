@@ -7,20 +7,23 @@ Compares many video pairs in one run — either:
   4. One reference run vs a LeRobot dataset (`good.mp4 ds_b --episodes 0-9`)
 
 Outputs an interactive `index.html` checkpoint dashboard (worst-first sorting, filters,
-A/B preview thumbnails, active-time delta stats, and links into each episode's full report),
-plus `summary.md` (PR-ready Markdown table) and `summary.json`.
+A/B preview thumbnails, active-time delta stats, a plain-words conclusion, and links into each
+episode's full report), plus `summary.md` (PR-ready Markdown table) and `summary.json`.
+`match_starts` re-pairs each B run with the A run that started most alike (`--pair start`).
 """
 import base64
 import html
 import json
 import re
+import weakref
 from collections import Counter
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from .core import compare, load_run
+from .core import (START_SCENE_GLOBAL_THR, START_SCENE_MEAN_THR, check_floor, compare, fingerprints,
+                   load_run, start_scene_score)
 from .hub import _hf_download, is_hub_repo
 from .report import COLORS, INFO_KINDS, diff_badge, summary, write_html
 
@@ -169,6 +172,38 @@ def resolve_batch_pairs(src_a, src_b, episodes=None, max_pairs=None):
     return pairs
 
 
+def _first_fp(spec, fps=10, cam="side"):
+    # ponytail: decodes the whole run to get frame 0; add a first-frame reader if pairing gets slow
+    g, p = fingerprints(load_run(spec, fps=fps, cam=cam)[:1])
+    return g[0], p[0]
+
+
+def start_distance(fp_a, fp_b):
+    """Frame-0 difference in units of the start-scene warning bars: below 1.0 = same start scene."""
+    mean, glob = start_scene_score(fp_a[1], fp_b[1], fp_a[0], fp_b[0])
+    return max(mean / START_SCENE_MEAN_THR, glob / START_SCENE_GLOBAL_THR)
+
+
+def match_starts(pairs, fps=10, cam="side", first_fp=None, log=print):
+    """Re-pair every B run with the A run (among the A runs in `pairs`) whose first frame is most alike.
+    A B run that no A run starts like (distance >= 1) gets a `skip` reason instead of an unfair comparison."""
+    first_fp = first_fp or (lambda s: _first_fp(s, fps, cam))
+    cands = list(dict.fromkeys(p["a"] for p in pairs))
+    fps_a = {a: first_fp(a) for a in cands}
+    out = []
+    for p in pairs:
+        fp_b = first_fp(p["b"])
+        dist = {a: start_distance(fps_a[a], fp_b) for a in cands}
+        best = min(cands, key=dist.get)
+        q = dict(p, a=best, start_dist=round(dist[best], 2))
+        if dist[best] >= 1.0:
+            q["skip"] = f"no A run starts like this one (closest: {best}, {dist[best]:.2f}x the same-scene limit)"
+        if log:
+            log(f"  {p['label']}: " + (q.get("skip") or f"A = {best} (start {dist[best]:.2f}x limit)"))
+        out.append(q)
+    return out
+
+
 def _thumb_b64(frame_rgb, box=None, color_hex="#e11d48", width=220):
     h, w = frame_rgb.shape[:2]
     im = cv2.resize(frame_rgb, (width, max(1, round(h * width / max(w, 1)))), interpolation=cv2.INTER_AREA)
@@ -207,10 +242,11 @@ def summarize_batch(records):
     """Aggregate per-episode batch records into checkpoint-level KPIs."""
     total = len(records)
     n_error = sum(1 for r in records if r["status"] == "ERROR")
-    ok_recs = [r for r in records if r["status"] != "ERROR"]
+    n_skipped = sum(1 for r in records if r["status"] == "SKIPPED")
+    ok_recs = [r for r in records if r["status"] not in ("ERROR", "SKIPPED")]
     n_diff = sum(1 for r in ok_recs if r["n_diffs"] > 0)
     n_clean = len(ok_recs) - n_diff
-    pass_rate = round(100.0 * n_clean / max(len(ok_recs), 1), 1) if ok_recs else 0.0
+    clean_pct = round(100.0 * n_clean / max(len(ok_recs), 1), 1) if ok_recs else 0.0
 
     act_a = [r["active_a"] for r in ok_recs if r.get("active_a") is not None]
     act_b = [r["active_b"] for r in ok_recs if r.get("active_b") is not None]
@@ -219,8 +255,9 @@ def summarize_batch(records):
     med_b = round(float(np.median(act_b)), 2) if act_b else 0.0
     med_d = round(float(np.median(act_d)), 2) if act_d else 0.0
 
-    n_slower = sum(1 for r in ok_recs if (r.get("active_delta_s", 0.0) >= 1.0 or r["kinds"].get("MORE TIME", 0) > 0))
-    n_faster = sum(1 for r in ok_recs if (r.get("active_delta_s", 0.0) <= -1.0 or r["kinds"].get("LESS TIME", 0) > 0))
+    # whole-run active time only: a run with one slower and one faster step is not counted as both
+    n_slower = sum(1 for r in ok_recs if r["active_delta_s"] >= 1.0)
+    n_faster = sum(1 for r in ok_recs if r["active_delta_s"] <= -1.0)
     n_start_warn = sum(1 for r in ok_recs if r.get("start_scene_warning"))
 
     kc = Counter()
@@ -234,7 +271,8 @@ def summarize_batch(records):
         n_clean=n_clean,
         n_diff=n_diff,
         n_error=n_error,
-        pass_rate_pct=pass_rate,
+        n_skipped=n_skipped,
+        clean_pct=clean_pct,               # share of compared pairs with no difference (not a task success rate)
         median_active_a=med_a,
         median_active_b=med_b,
         median_active_delta_s=med_d,
@@ -245,13 +283,44 @@ def summarize_batch(records):
     )
 
 
+def conclusion(records, stats):
+    """The batch in a few plain sentences (dashboard, summary.md and summary.json)."""
+    ok = [r for r in records if r["status"] not in ("ERROR", "SKIPPED")]
+    if not ok:
+        return ["No pair could be compared."]
+    out = [f"B differs from A in {stats['n_diff']} of {stats['n_ok']} compared episodes "
+           f"({stats['n_clean']} show no difference)."]
+    d = stats["median_active_delta_s"]
+    timing = (f"median active time {stats['median_active_a']:.1f} s → {stats['median_active_b']:.1f} s ({d:+.1f} s); "
+              f"{stats['n_slower']} slower, {stats['n_faster']} faster.")
+    out.append((f"B is {'slower' if d > 0 else 'faster'}: " if abs(d) >= 1.0 else "Timing is about the same: ") + timing)
+    eps = Counter(k for r in ok for k in r["kinds"])
+    if eps:
+        out.append("Most common: " + ", ".join(f"`{k}` in {v} episode{'s' if v > 1 else ''}"
+                                                for k, v in eps.most_common(3)) + ".")
+    worst = max(ok, key=lambda r: (r["n_diffs"], r["active_delta_s"]))
+    if worst["n_diffs"]:
+        out.append(f"Look first at {worst['label']} ({worst['n_diffs']} differences, {worst['active_delta_s']:+.1f} s).")
+    if stats["n_start_warn"]:
+        out.append(f"{stats['n_start_warn']} pair(s) started from different scenes: part of their differences may "
+                   "come from the start, not the policy.")
+    if stats["n_skipped"]:
+        out.append(f"{stats['n_skipped']} B run(s) skipped: no A run started like them.")
+    if stats["n_error"]:
+        out.append(f"{stats['n_error']} episode(s) could not be compared (see the table).")
+    return out
+
+
 def format_markdown(records, stats, name_a, name_b, gated=False, note=""):
     """Render a clean GitHub-Flavored Markdown summary table (PR-comment ready)."""
     lines = [
         f"## rollout-diff batch summary (`{name_a}` → `{name_b}`)",
         "",
+        "**Conclusion:** " + " ".join(conclusion(records, stats)),
+        "",
         (f"- **Episodes:** {stats['total']} total · **{stats['n_clean']} clean** · "
-         f"**{stats['n_diff']} with diffs** ({stats['pass_rate_pct']:.1f}% clean)"
+         f"**{stats['n_diff']} with diffs** ({stats['clean_pct']:.1f}% clean)"
+         + (f" · **{stats['n_skipped']} skipped**" if stats["n_skipped"] else "")
          + (f" · **{stats['n_error']} errors**" if stats["n_error"] else "")),
         (f"- **Median active time:** {stats['median_active_a']:.1f} s → {stats['median_active_b']:.1f} s "
          f"(**{stats['median_active_delta_s']:+.1f} s**) · {stats['n_slower']} slower, {stats['n_faster']} faster"),
@@ -268,10 +337,11 @@ def format_markdown(records, stats, name_a, name_b, gated=False, note=""):
         "| Episode | Status | Active Time | Differences | Report |",
         "| :--- | :---: | :---: | :--- | :---: |",
     ]
-    ordered = sorted(records, key=lambda r: (0 if r["status"] == "ERROR" else 1, -r["n_diffs"], -r.get("end_score", 0.0)))
+    rank = {"ERROR": 0, "SKIPPED": 2}
+    ordered = sorted(records, key=lambda r: (rank.get(r["status"], 1), -r["n_diffs"], -r.get("end_score", 0.0)))
     for r in ordered:
-        if r["status"] == "ERROR":
-            lines.append(f"| `{r['label']}` | ERROR | – | {r.get('error', 'failed')} | – |")
+        if r["status"] in rank:
+            lines.append(f"| `{r['label']}` | {r['status']} | – | {r['top_text'].replace('|', '/')} | – |")
             continue
         t_str = f"{r['active_a']:.1f} s → {r['active_b']:.1f} s ({r['active_delta_s']:+.1f} s)"
         diff_txt = r["top_text"].replace("|", "/") if r["top_text"] else "no differences"
@@ -299,12 +369,15 @@ def write_dashboard_html(records, stats, out_path, name_a, name_b, gated=False, 
     meta_parts = [f"A: {html.escape(str(name_a))}", f"B: {html.escape(str(name_b))}"]
     if note:
         meta_parts.append(html.escape(str(note)))
+    bold = lambda s: re.sub(r"`([^`]+)`", r"<b>\1</b>", html.escape(s))
+    concl = "".join("<li>" + bold(s) + "</li>" for s in conclusion(records, stats))
     page = (
         DASHBOARD_TEMPLATE
-        .replace("__DATA__", json.dumps(payload))
+        .replace("__DATA__", json.dumps(payload).replace("</", "<\\/"))   # names cannot close the <script>
         .replace("__BADGE__", html.escape(badge_txt))
         .replace("__BCLASS__", badge_cls)
         .replace("__META__", " &middot; ".join(meta_parts))
+        .replace("__CONCLUSION__", concl)
     )
     Path(out_path).write_text(page, encoding="utf-8")
 
@@ -319,31 +392,53 @@ def _memoize_robot_mask(robot_fn):
         key = (id(frames), frames.shape, int(idx[0]), int(idx[-1]), len(idx))
         if key not in cache:
             cache[key] = robot_fn(frames, idx, run_motion)
+            weakref.finalize(frames, cache.pop, key, None)   # run freed: drop its masks (a new run may reuse its id)
         return cache[key]
 
     return _wrapped
+
+
+def _bare_rec(pair, i, status, text):
+    """Table row for a pair that was skipped or could not be compared."""
+    return dict(id=pair["id"], index=i, label=pair["label"], spec_a=pair["a"], spec_b=pair["b"], report_href=None,
+                status=status, badge=status, badge_cls="fail" if status == "ERROR" else "skip", n_diffs=0, kinds={},
+                dur_a=0.0, dur_b=0.0, active_a=None, active_b=None, active_delta_s=None, end_score=0.0,
+                start_scene_warning=None, start_dist=pair.get("start_dist"), top_text=text,
+                thumb_a="", thumb_b="", items=[])
 
 
 def run_batch(pairs, out_dir, name_a="", name_b="", fps=10, cam="side", fp="global",
               alike=None, idle=None, spatial=True, spatial_thr=None, mid_thr=None,
               world_diff_mode=False, channels=False, arm_diff=False, track=False,
               robot=None, change_model=None, match_model=None, also=None,
-              min_s=1.0, gated=False, note="", log=print):
-    """Execute a full batch comparison, writing per-episode HTML reports + `index.html` + `summary.md/json`."""
+              min_s=1.0, gated=False, note="", floor=None, reports="all", log=print):
+    """Execute a full batch comparison, writing per-episode HTML reports + `index.html` + `summary.md/json`.
+    `floor`: a `rollout-diff calibrate` result; adds its timing check and PASS/FAIL. `reports="diff"`: write
+    per-episode reports only for pairs with differences. Pairs with a `skip` reason are listed, not compared."""
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     frame_cache = {}
     robot_cached = _memoize_robot_mask(robot)
+    todo = [p for p in pairs if not p.get("skip")]
+    uses = Counter([p["a"] for p in todo] + [p["b"] for p in todo])
 
     def _get_frames(spec):
-        if spec not in frame_cache:
-            frame_cache[spec] = load_run(spec, fps=fps, cam=cam)
-        return frame_cache[spec]
+        if spec in frame_cache:
+            return frame_cache[spec]
+        frames = load_run(spec, fps=fps, cam=cam)
+        if uses[spec] > 1:          # only runs used again (the reference) stay in RAM; one-off runs are freed
+            frame_cache[spec] = frames
+        return frames
 
-    goods_frames = [_get_frames(g) for g in (also or [])]
+    goods_frames = [load_run(g, fps=fps, cam=cam) for g in (also or [])]
     records = []
     for i, pair in enumerate(pairs, start=1):
         label, sp_a, sp_b, slug = pair["label"], pair["a"], pair["b"], pair["id"]
+        if pair.get("skip"):
+            records.append(_bare_rec(pair, i, "SKIPPED", pair["skip"]))
+            if log:
+                log(f"[{i}/{len(pairs)}] {label}: SKIPPED ({pair['skip']})")
+            continue
         if log:
             log(f"[{i}/{len(pairs)}] {label}: {sp_a}  vs  {sp_b}")
         try:
@@ -367,14 +462,17 @@ def run_batch(pairs, out_dir, name_a="", name_b="", fps=10, cam="side", fp="glob
                     ckw["mid_thr"] = mid_thr
                 res = compare(fa, fb, **ckw)
 
-            shown, verdict = summary(res, min_s=min_s)
+            floor_items = check_floor(res, floor) if floor else None
+            shown, verdict = summary(res, min_s=min_s, floor_items=floor_items)
             badge, bcls = diff_badge(shown, gated=gated, verdict=verdict)
-            rep_name = f"{slug}.html"
-            write_html(res, fa, fb, str(out_p / rep_name), sp_a, sp_b, min_s=min_s, floor_note=note, gated=gated)
+            non_info = [it for it in shown if it["kind"] not in INFO_KINDS]
+            rep_name = f"{slug}.html" if (reports == "all" or non_info or verdict == "FAIL") else None
+            if rep_name:
+                write_html(res, fa, fb, str(out_p / rep_name), sp_a, sp_b, min_s=min_s, floor_items=floor_items,
+                           floor_note=note, gated=gated)
 
             (sa, ea), (sb, eb) = res["trim_a"], res["trim_b"]
             act_a, act_b = round((ea - sa) / fps, 2), round((eb - sb) / fps, 2)
-            non_info = [it for it in shown if it["kind"] not in INFO_KINDS]
             kinds = dict(Counter(it["kind"] for it in non_info))
             top_lines = [f"{it['kind']}: {it['text']}" for it in non_info[:2]]
             if len(non_info) > 2:
@@ -400,6 +498,7 @@ def run_batch(pairs, out_dir, name_a="", name_b="", fps=10, cam="side", fp="glob
                 active_delta_s=round(act_b - act_a, 2),
                 end_score=round(float(sp.get("end_score", 0.0)), 3),
                 start_scene_warning=res.get("start_scene_warning"),
+                start_dist=pair.get("start_dist"),
                 top_text=" · ".join(top_lines),
                 thumb_a=th_a,
                 thumb_b=th_b,
@@ -409,13 +508,7 @@ def run_batch(pairs, out_dir, name_a="", name_b="", fps=10, cam="side", fp="glob
                 log(f"    -> {badge:10s} active {act_a:.1f}s -> {act_b:.1f}s ({act_b - act_a:+.1f}s)"
                     + (f"  | {top_lines[0]}" if top_lines else ""))
         except Exception as exc:
-            rec = dict(
-                id=slug, index=i, label=label, spec_a=sp_a, spec_b=sp_b, report_href=None,
-                status="ERROR", badge="ERROR", badge_cls="fail", n_diffs=0, kinds={},
-                dur_a=0.0, dur_b=0.0, active_a=None, active_b=None, active_delta_s=0.0,
-                end_score=0.0, start_scene_warning=None, top_text=str(exc), error=str(exc),
-                thumb_a="", thumb_b="", items=[],
-            )
+            rec = dict(_bare_rec(pair, i, "ERROR", str(exc)), error=str(exc))
             if log:
                 log(f"    -> ERROR: {exc}")
         records.append(rec)
@@ -428,7 +521,7 @@ def run_batch(pairs, out_dir, name_a="", name_b="", fps=10, cam="side", fp="glob
     write_dashboard_html(records, stats, out_p / "index.html", na, nb, gated=gated, note=note)
 
     json_payload = dict(
-        a=na, b=nb, note=note, gated=gated, stats=stats,
+        a=na, b=nb, note=note, gated=gated, stats=stats, conclusion=conclusion(records, stats),
         records=[{k: v for k, v in r.items() if k not in ("thumb_a", "thumb_b")} for r in records],
     )
     (out_p / "summary.json").write_text(json.dumps(json_payload, indent=1, default=float), encoding="utf-8")
@@ -448,7 +541,8 @@ main { max-width:1240px; margin:0 auto; padding:20px 16px 48px; display:grid; ga
 h1 { font-size:21px; margin:0 0 4px; display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
 .muted { color:var(--muted); font-size:12.5px; }
 .badge { display:inline-block; padding:2px 10px; border-radius:6px; font-weight:700; font-size:12.5px; color:#fff; white-space:nowrap; }
-.badge.pass { background:#15803d; } .badge.fail { background:#dc2626; } .badge.diff { background:#ea580c; }
+.badge.pass { background:#15803d; } .badge.fail { background:#dc2626; } .badge.diff { background:#ea580c; } .badge.skip { background:#64748b; }
+.concl { margin:0; padding-left:20px; } .concl li { margin:3px 0; }
 .kpis { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px; }
 .kpi { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
 .kpi-lbl { font-size:11.5px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); font-weight:700; }
@@ -481,6 +575,7 @@ tr.row:hover { background:var(--bg); }
   <h1>rollout-diff batch <span class="badge __BCLASS__">__BADGE__</span></h1>
   <div class="muted">__META__</div>
 </section>
+<section class="card"><div class="kpi-lbl" style="margin-bottom:6px">Conclusion</div><ul class="concl">__CONCLUSION__</ul></section>
 <section class="kpis" id="kpis"></section>
 <section class="card">
   <div class="toolbar">
@@ -519,8 +614,8 @@ kpiBox.innerHTML = `
   <div class="kpi">
     <div class="kpi-lbl">Clean vs Changed</div>
     <div class="kpi-val">${S.n_clean} / ${S.n_ok} clean</div>
-    <div class="muted">${S.pass_rate_pct.toFixed(1)}% clean &middot; ${S.n_diff} with diffs${S.n_error ? ` &middot; ${S.n_error} errors` : ""}</div>
-    <div class="bar"><i style="width:${Math.max(0, Math.min(100, S.pass_rate_pct))}%"></i></div>
+    <div class="muted">${S.clean_pct.toFixed(1)}% clean &middot; ${S.n_diff} with diffs${S.n_skipped ? ` &middot; ${S.n_skipped} skipped` : ""}${S.n_error ? ` &middot; ${S.n_error} errors` : ""}</div>
+    <div class="bar"><i style="width:${Math.max(0, Math.min(100, S.clean_pct))}%"></i></div>
   </div>
   <div class="kpi">
     <div class="kpi-lbl">Median Active Time</div>
@@ -550,7 +645,7 @@ function render() {
   let rows = D.records.slice();
   if (flt === "diff") rows = rows.filter(r => r.n_diffs > 0 || r.status === "ERROR");
   else if (flt === "clean") rows = rows.filter(r => r.n_diffs === 0 && r.status !== "ERROR");
-  else if (flt === "slow") rows = rows.filter(r => r.active_delta_s >= 1.0 || (r.kinds && r.kinds["MORE TIME"]));
+  else if (flt === "slow") rows = rows.filter(r => r.active_delta_s >= 1.0);
   if (query) {
     const q = query.toLowerCase();
     rows = rows.filter(r => (r.label + " " + r.top_text + " " + Object.keys(r.kinds || {}).join(" ")).toLowerCase().includes(q));
@@ -558,7 +653,7 @@ function render() {
   if (sortBy === "worst") {
     rows.sort((a, b) => (b.status === "ERROR") - (a.status === "ERROR") || b.n_diffs - a.n_diffs || b.end_score - a.end_score || a.index - b.index);
   } else if (sortBy === "slowest") {
-    rows.sort((a, b) => (b.active_delta_s || -999) - (a.active_delta_s || -999));
+    rows.sort((a, b) => (b.active_delta_s ?? -999) - (a.active_delta_s ?? -999));
   } else {
     rows.sort((a, b) => a.index - b.index);
   }

@@ -8,6 +8,7 @@ import pytest
 from rollout_diff.batch import (
     _memoize_robot_mask,
     format_markdown,
+    match_starts,
     parse_episodes,
     resolve_batch_pairs,
     run_batch,
@@ -119,20 +120,23 @@ def test_run_batch_writes_dashboard_markdown_json_and_handles_errors(monkeypatch
             spatial_items=sp_items, start_scene_score=0.05, start_scene_warning=None,
         )
 
-    monkeypatch.setattr(batch_mod, "load_run", fake_load)
+    loads = []
+    monkeypatch.setattr(batch_mod, "load_run", lambda spec, **kw: (loads.append(spec), fake_load(spec, **kw))[1])
     monkeypatch.setattr(batch_mod, "compare", fake_compare)
 
     pairs = [
         dict(id="ep_clean", label="ep_clean", a="ref.mp4", b="clean.mp4"),
         dict(id="ep_slow_fail", label="ep_slow_fail", a="ref.mp4", b="slow_fail.mp4"),
         dict(id="ep_broken", label="ep_broken", a="ref.mp4", b="broken.mp4"),
+        dict(id="ep_far", label="ep_far", a="ref.mp4", b="far.mp4", skip="no A run starts like this one"),
     ]
     out_dir = tmp_path / "dash"
     res = run_batch(pairs, out_dir, name_a="ref.mp4", name_b="eval/", log=None)
 
     st = res["stats"]
-    assert st["total"] == 3 and st["n_ok"] == 2 and st["n_clean"] == 1 and st["n_diff"] == 1 and st["n_error"] == 1
-    assert st["pass_rate_pct"] == 50.0
+    assert st["total"] == 4 and st["n_ok"] == 2 and st["n_clean"] == 1 and st["n_diff"] == 1 and st["n_error"] == 1
+    assert st["n_skipped"] == 1 and st["clean_pct"] == 50.0
+    assert loads.count("ref.mp4") == 1 and "far.mp4" not in loads   # reused reference loaded once; skipped never loaded
     assert st["kind_counts"]["OBJECT DIFF"] == 1 and st["kind_counts"]["MORE TIME"] == 1
     assert st["n_slower"] == 1
 
@@ -144,11 +148,29 @@ def test_run_batch_writes_dashboard_markdown_json_and_handles_errors(monkeypatch
     m = re.search(r"const D = (\{.*?\});", idx_html)
     assert m is not None
     embedded = json.loads(m.group(1))
-    assert len(embedded["records"]) == 3
+    assert len(embedded["records"]) == 4
     assert "ep_slow_fail.html" in idx_html and "Filter episodes" in idx_html
+    assert "Conclusion" in idx_html and "B differs from A in 1 of 2 compared episodes" in idx_html
 
     md = (out_dir / "summary.md").read_text(encoding="utf-8")
     assert "| `ep_slow_fail` |" in md and "| `ep_clean` |" in md and "| `ep_broken` | ERROR |" in md
+    assert "| `ep_far` | SKIPPED |" in md and "**Conclusion:**" in md and "Look first at ep_slow_fail" in md
 
     js = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
-    assert js["stats"]["n_diff"] == 1 and len(js["records"]) == 3
+    assert js["stats"]["n_diff"] == 1 and len(js["records"]) == 4 and js["conclusion"]
+
+
+def test_match_starts_pairs_nearest_start_and_skips_unmatched():
+    rng = np.random.default_rng(0)
+    unit = lambda v: (v / np.linalg.norm(v)).astype(np.float32)
+    scene1, scene2 = rng.normal(size=(256, 8)).astype(np.float32), rng.normal(size=(256, 8)).astype(np.float32)
+    g1, g2, g3 = unit(rng.normal(size=8)), unit(rng.normal(size=8)), unit(rng.normal(size=8))
+    fps_by_spec = {
+        "A1": (g1, scene1), "A2": (g2, scene2),
+        "B1": (g2, scene2),          # starts like A2, not like its index partner A1
+        "B2": (g3, -scene1),         # starts like nothing
+    }
+    pairs = [dict(id="b1", label="b1", a="A1", b="B1"), dict(id="b2", label="b2", a="A2", b="B2")]
+    out = match_starts(pairs, first_fp=fps_by_spec.get, log=None)
+    assert out[0]["a"] == "A2" and "skip" not in out[0] and out[0]["start_dist"] < 1.0
+    assert "skip" in out[1]

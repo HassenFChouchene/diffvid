@@ -8,7 +8,7 @@ Quick 3-line Python API:
 import json
 from pathlib import Path
 
-__version__ = "0.3.0"
+__version__ = "1.0.0"
 
 
 class DiffResult:
@@ -33,6 +33,7 @@ class DiffResult:
         self.active_b = round((eb - sb) / fps, 2)
         self.active_delta_s = round(self.active_b - self.active_a, 2)
         self.start_scene_warning = raw.get("start_scene_warning")
+        self.explanation = raw.get("explanation")
 
         from .report import INFO_KINDS
         self.n_diffs = sum(1 for it in shown if it["kind"] not in INFO_KINDS)
@@ -67,6 +68,7 @@ class DiffResult:
             active_a=self.active_a, active_b=self.active_b, active_delta_s=self.active_delta_s,
             start_scene_score=self.raw.get("start_scene_score"),
             start_scene_warning=self.start_scene_warning,
+            explanation=self.explanation,
             items=self.items,
         )
         if path is not None:
@@ -99,7 +101,8 @@ class DiffResult:
 
 
 def diff(a, b, *, cam="side", fps=10, fp="global", world_diff=False, channels=False,
-         track=False, arm_diff=False, also=None, min_s=1.0, gated=False, robot=None):
+         track=False, arm_diff=False, explain=False, explain_model=None, explain_backend="auto",
+         explain_url=None, explain_4bit=False, also=None, min_s=1.0, gated=False, robot=None):
     """Compare two robot runs (`.mp4` files or local/HF Hub `dataset#episode`) in one Python call.
 
     Returns a `DiffResult` with `.items`, `.badge`, `.active_delta_s`, `.save_html(...)`,
@@ -129,6 +132,13 @@ def diff(a, b, *, cam="side", fps=10, fp="global", world_diff=False, channels=Fa
             note = "OBJECT DIFF (32x32 plates) + REST DIFF + TIMING" + (" · LocoTrack-S" if track else "")
 
     shown, verdict = summary(res, min_s=min_s)
+    if explain:
+        from .explain import explain_diff
+        res["explanation"] = explain_diff(
+            res, fa, fb, shown, backend=explain_backend, model=explain_model,
+            url=explain_url, load_4bit=explain_4bit,
+        )
+        note = (note + " · " if note else "") + f"VLM ({res['explanation']['model']})"
     badge, _ = diff_badge(shown, gated=gated, verdict=verdict)
     return DiffResult(res, fa, fb, name_a, name_b, shown, verdict, badge, note=note, min_s=min_s, gated=gated)
 

@@ -2,6 +2,7 @@
 import base64
 import html
 import json
+from pathlib import Path
 
 import cv2
 
@@ -58,8 +59,8 @@ def summary(res, min_s=1.0, floor_items=None, obj_items=None):
         elif kind == "UNUSUAL":
             a0, a1 = it["a"]
             b0, b1 = it["b"]
-            text = (f"unusual from B {tb(b0)} s to {tb(b1)} s (A {ta(a0)}-{ta(a1)} s): {it['score']:.1f}x what "
-                    f"normal runs reach there")
+            text = it.get("detail") or (f"unusual from B {tb(b0)} s to {tb(b1)} s (A {ta(a0)}-{ta(a1)} s): "
+                                        f"{it['score']:.1f}x what normal runs reach there")
         elif kind == "MOST DIFFERENT":
             text = (f"nothing beyond what the normal runs show; closest at B {tb(it['b'][0])} s "
                     f"({it['score']:.1f}x of the normal-run level)")
@@ -96,8 +97,8 @@ def summary(res, min_s=1.0, floor_items=None, obj_items=None):
             text = f"-{sec:.1f} s at A {ta(a0)}-{ta(a1)} s (B faster)"
         shown.append(dict(it, text=text, seconds=sec))
     shown += [dict(it, seconds=0.0) for it in obj_items or []]
-    fail = any(it["kind"] in FAILS - ({"ENDS EARLY"} if outcome_ok else set()) for it in shown) or \
-        any(it["kind"] == "MORE TIME" and it["extra"] / fps >= min_s and not after(it) for it in shown)
+    fail = any(not it.get("info") and it["kind"] in FAILS - ({"ENDS EARLY"} if outcome_ok else set()) for it in shown) or \
+        any(not it.get("info") and it["kind"] == "MORE TIME" and it["extra"] / fps >= min_s and not after(it) for it in shown)
     return shown, "FAIL" if fail else "PASS"
 
 
@@ -105,7 +106,7 @@ def diff_badge(shown, gated=False, verdict="PASS"):
     """Header badge label and CSS class: neutral 'N DIFFS' / 'NO DIFF' by default, 'PASS'/'FAIL' when gated."""
     if gated:
         return verdict, verdict.lower()
-    n = sum(1 for it in shown if it["kind"] not in INFO_KINDS)
+    n = sum(1 for it in shown if it["kind"] not in INFO_KINDS and not it.get("info"))
     if n == 0:
         return "NO DIFF", "pass"
     return (f"{n} DIFF" if n == 1 else f"{n} DIFFS"), "diff"
@@ -139,8 +140,10 @@ def _jpegs(frames, width=320):
 
 
 def write_html(res, fa, fb, out, name_a, name_b, min_s=1.0, floor_items=None, floor_note="",
-               obj_items=None, gated=None):
-    shown, verdict = summary(res, min_s, floor_items, obj_items)
+               obj_items=None, gated=None, verdict=None):
+    shown, auto_verdict = summary(res, min_s, floor_items, obj_items)
+    if verdict is None:
+        verdict = auto_verdict
     if gated is None:
         gated = bool(floor_items is not None or obj_items is not None)
     badge_txt, badge_cls = diff_badge(shown, gated=gated, verdict=verdict)
@@ -160,7 +163,9 @@ def write_html(res, fa, fb, out, name_a, name_b, min_s=1.0, floor_items=None, fl
             jump=int(it["peak_step"]) if it["kind"] in ("MID-RUN DIFF", "MISSING OUTCOME", "EXTRA CHANGE", "WRONG PLACE", "OBJECT LOST", "SAME OUTCOME", "OBJECT DIFF", "ARM DIFF") else _steps(it, res["path"], sa, sb)[0],
             color=COLORS[it["kind"]],
             box=it.get("box"),
+            label=it.get("object_name") or it["kind"],
             track=it.get("track"),
+            missing=("not placed" in it["text"] or "removed / missing" in it["text"]),
             info=bool(it.get("info", False)),
         ) for it in shown],
         spatial=dict(
@@ -172,6 +177,7 @@ def write_html(res, fa, fb, out, name_a, name_b, min_s=1.0, floor_items=None, fl
             end_score=float(sp["end_score"]),
             peaks=sp["peaks"],
         ) if sp else None,
+        explanation=res.get("explanation"),
     )
     sp_note = f" &middot; end diff score {sp['end_score']:.2f}" if sp else ""
     act_a, act_b = (ea - sa) / res["fps"], (eb - sb) / res["fps"]
@@ -186,6 +192,7 @@ def write_html(res, fa, fb, out, name_a, name_b, min_s=1.0, floor_items=None, fl
         .replace("__LENS__", f"A {res['len_a'] / res['fps']:.1f} s, B {res['len_b'] / res['fps']:.1f} s{act_note}"
                              f" &middot; fingerprint {res['fp']}{sp_note} &middot; timing items &lt; {min_s:g} s hidden"
                              + (f" &middot; {html.escape(floor_note)}" if floor_note else ""))
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
     with open(out, "w", encoding="utf-8") as fh:
         fh.write(page)
     return verdict
@@ -212,6 +219,20 @@ h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(-
 .items button:hover, .items button.active { background:var(--bg); border-color:var(--line); }
 .tag { font-size:11px; font-weight:700; padding:1px 6px; border-radius:4px; color:#fff; flex:none; letter-spacing:.02em; }
 .peaks { display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:10px; }
+.steps-list { list-style:none; margin:8px 0 0; padding:0; display:grid; gap:6px; }
+.steps-list button { all:unset; cursor:pointer; display:grid; grid-template-columns:76px 1fr auto; gap:10px; align-items:center; padding:7px 10px; border-radius:7px; border:1px solid var(--line); background:var(--bg); width:100%; box-sizing:border-box; }
+.steps-list button:hover, .steps-list button.active { border-color:var(--accent); }
+.st-pill { font-size:11px; font-weight:700; padding:2px 7px; border-radius:5px; text-align:center; color:#fff; letter-spacing:.02em; }
+.st-OK { background:#15803d; } .st-SLOW { background:#d97706; } .st-MISSED { background:#dc2626; } .st-FAILED { background:#e11d48; }
+.st-meta { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.exp-head { font-size:15px; font-weight:600; margin:4px 0 8px; }
+.exp-cause { padding:8px 11px; border-radius:8px; background:var(--bg); border-left:3px solid var(--accent); margin:6px 0 10px; font-size:13.5px; }
+.exp-list { margin:6px 0 0; padding-left:18px; display:grid; gap:4px; font-size:13.5px; }
+.exp-objs { display:grid; gap:5px; margin:8px 0; }
+.exp-obj-btn { all:unset; cursor:pointer; display:flex; gap:8px; align-items:baseline; padding:5px 8px; border-radius:6px; background:var(--bg); border:1px solid var(--line); font-size:13px; }
+.exp-obj-btn:hover { border-color:var(--accent); }
+.exp-badge { font-size:11px; font-weight:700; padding:1px 7px; border-radius:4px; color:#fff; margin-left:6px; }
+.exp-different { background:#dc2626; } .exp-same { background:#15803d; } .exp-uncertain { background:#64748b; }
 .peak-card { border:1px solid var(--line); border-radius:8px; padding:8px; background:var(--bg); cursor:pointer; text-align:left; color:inherit; font:inherit; }
 .peak-card:hover { border-color:var(--accent); }
 .peak-pair { display:grid; grid-template-columns:1fr 1fr; gap:4px; margin-bottom:6px; }
@@ -245,6 +266,13 @@ input[type=range] { flex:1; min-width:160px; }
   <div class="muted">A: __A__ &middot; B: __B__<br>__LENS__</div>
   __WARN__
   <ul class="items" id="items"></ul>
+</section>
+<section class="card" id="explain-card" style="display:none">
+  <h2 id="explain-hdr">VLM Explanation</h2>
+  <div class="exp-head" id="explain-head"></div>
+  <div class="exp-cause" id="explain-cause" style="display:none"></div>
+  <div class="exp-objs" id="explain-objs"></div>
+  <ul class="exp-list" id="explain-obs"></ul>
 </section>
 <section class="card" id="peaks-card" style="display:none">
   <h2>Key Differences (click to jump)</h2>
@@ -300,11 +328,12 @@ if (SP) {
   for (let i = 0; i < bin.length; i++) heatBytes[i] = bin.charCodeAt(i);
 }
 
-let ovMode = SP ? "both" : "off";
+const HASBOX = D.items.some(it => it.box && !it.info);   // boxed items without a heatmap (e.g. 'check') still show
+let ovMode = SP ? "both" : (HASBOX ? "box" : "off");
 let viewMode = "sbs";
 let flickShowB = true, flickTimer = null;
 let curStep = 0, playTimer = null, speedMul = 1;
-let pinnedBox = null, pinnedColor = "#ff2d55", pinnedHideHeat = false, pinnedTrack = null;
+let pinnedBox = null, pinnedColor = "#ff2d55", pinnedLabel = null, pinnedHideHeat = false, pinnedTrack = null, pinnedMissing = false;
 
 const offCvs = document.createElement("canvas");
 offCvs.width = G; offCvs.height = G;
@@ -369,34 +398,68 @@ function drawOverlay(cvs, img, s, mode) {
     ctx.imageSmoothingEnabled = true;
     ctx.drawImage(offCvs, 0, 0, w, h);
   }
-  // a moving box only while a reported difference is on: raw per-frame peaks below the alarm levels are noise
-  const live = D.items.find(it => !it.info && BOXED.has(it.kind) && it.steps[0] <= s && s <= it.steps[1]);
-  const box = pinnedBox || (live ? peakBoxForStep(s) : null);
-  if (box) {
-    const [x0, y0, x1, y1] = box;
-    ctx.strokeStyle = pinnedBox ? pinnedColor : live.color;
+  function drawBoxWithTag(bx, col, tagText, dashed) {
+    const [x0, y0, x1, y1] = bx;
+    ctx.save();
+    ctx.strokeStyle = col;
     ctx.lineWidth = Math.max(2, Math.round(w / 130));
+    if (dashed) ctx.setLineDash([6, 4]);
     ctx.strokeRect(x0 * w, y0 * h, (x1 - x0) * w, (y1 - y0) * h);
+    ctx.restore();
+    if (tagText && cvs === ob) {
+      ctx.save();
+      const fs = Math.max(10, Math.round(w / 30));
+      ctx.font = `700 ${fs}px system-ui, sans-serif`;
+      const tw = ctx.measureText(tagText).width;
+      const pad = 4, bh = fs + 6;
+      const rx = Math.max(2, Math.min(w - tw - 2 * pad - 2, x0 * w));
+      const ry = (y0 * h - bh - 2 >= 2) ? (y0 * h - bh - 2) : Math.min(h - bh - 2, y0 * h + 2);
+      ctx.fillStyle = col;
+      ctx.fillRect(rx, ry, tw + 2 * pad, bh);
+      ctx.fillStyle = "#fff";
+      ctx.fillText(tagText, rx + pad, ry + fs + 1);
+      ctx.restore();
+    }
   }
-  if (pinnedTrack && pinnedTrack.length >= 2 && cvs === ob) {
+  function drawTrackLine(tr) {
+    if (!tr || tr.length < 2 || cvs !== ob) return;
     ctx.save();
     ctx.strokeStyle = "#facc15";
     ctx.fillStyle = "#facc15";
     ctx.lineWidth = Math.max(2.5, w / 110);
     ctx.lineCap = "round"; ctx.lineJoin = "round";
     ctx.beginPath();
-    pinnedTrack.forEach(([tx, ty], i) => { if (i === 0) ctx.moveTo(tx * w, ty * h); else ctx.lineTo(tx * w, ty * h); });
+    tr.forEach(([tx, ty], i) => { if (i === 0) ctx.moveTo(tx * w, ty * h); else ctx.lineTo(tx * w, ty * h); });
     ctx.stroke();
-    const [sx, sy] = pinnedTrack[0], [ex, ey] = pinnedTrack[pinnedTrack.length - 1];
-    ctx.beginPath(); ctx.arc(sx * w, sy * h, Math.max(3.5, w / 80), 0, Math.PI * 2); ctx.fill();
-    const [px, py] = pinnedTrack[pinnedTrack.length - 2];
+    const [sx, sy] = tr[0], [ex, ey] = tr[tr.length - 1];
+    ctx.fillStyle = "#22c55e";
+    ctx.beginPath(); ctx.arc(sx * w, sy * h, Math.max(3.5, w / 78), 0, Math.PI * 2); ctx.fill();
+    const [px, py] = tr[tr.length - 2];
     const ang = Math.atan2((ey - py) * h, (ex - px) * w), hl = Math.max(8, w / 34);
+    ctx.fillStyle = "#facc15";
     ctx.beginPath();
     ctx.moveTo(ex * w, ey * h);
     ctx.lineTo(ex * w - hl * Math.cos(ang - 0.45), ey * h - hl * Math.sin(ang - 0.45));
     ctx.lineTo(ex * w - hl * Math.cos(ang + 0.45), ey * h - hl * Math.sin(ang + 0.45));
     ctx.closePath(); ctx.fill();
     ctx.restore();
+  }
+  if (pinnedBox) {
+    drawBoxWithTag(pinnedBox, pinnedColor, pinnedLabel, pinnedMissing);
+    if (pinnedTrack) drawTrackLine(pinnedTrack);
+  } else {
+    // Show ALL active outcome boxes and motion trajectories simultaneously!
+    const actives = D.items.filter(it => !it.info && it.box && it.steps[0] <= s && s <= it.steps[1]);
+    if (actives.length) {
+      actives.forEach(it => {
+        drawBoxWithTag(it.box, it.color, it.label || it.kind, Boolean(it.missing));
+        if (it.track) drawTrackLine(it.track);
+      });
+    } else {
+      const live = D.items.find(it => !it.info && BOXED.has(it.kind) && it.steps[0] <= s && s <= it.steps[1]);
+      const box = live ? peakBoxForStep(s) : null;
+      if (box) drawBoxWithTag(box, live.color, live.kind);
+    }
   }
 }
 
@@ -407,7 +470,7 @@ ib.onload = () => drawOverlay(ob, ib, curStep, ovMode);
 
 function show(s, opts) {
   s = Math.max(0, Math.min(n - 1, s));
-  if (!opts || !opts.keepPin) { pinnedBox = null; pinnedHideHeat = false; pinnedTrack = null; }
+  if (!opts || !opts.keepPin) { pinnedBox = null; pinnedLabel = null; pinnedHideHeat = false; pinnedTrack = null; pinnedMissing = false; }
   curStep = s; pos.value = s;
   const [i, j] = D.path[s];
   const ta = ((i + D.sa) / D.fps).toFixed(1), tb = ((j + D.sb) / D.fps).toFixed(1);
@@ -497,11 +560,11 @@ D.items.forEach((it, idx) => {
     if ((it.kind === "SETUP DIFF" || it.kind === "END DIFF" || it.kind === "MISSING OUTCOME" ||
          it.kind === "EXTRA CHANGE" || it.kind === "WRONG PLACE" || it.kind === "OBJECT LOST" ||
          it.kind === "SAME OUTCOME" || it.kind === "OBJECT DIFF" || it.kind === "ARM DIFF") && it.box) {
-      pinnedBox = it.box; pinnedColor = it.color; pinnedTrack = it.track || null;
+      pinnedBox = it.box; pinnedColor = it.color; pinnedLabel = it.label || it.kind; pinnedTrack = it.track || null; pinnedMissing = Boolean(it.missing);
       pinnedHideHeat = (it.kind === "SETUP DIFF" || it.kind === "SAME OUTCOME");
       show(it.kind === "SETUP DIFF" ? 0 : it.jump, { keepPin: true });
     } else {
-      pinnedBox = null; pinnedHideHeat = false; pinnedTrack = null;
+      pinnedBox = null; pinnedHideHeat = false; pinnedTrack = null; pinnedMissing = false;
       show(it.jump);
     }
   };
@@ -564,7 +627,11 @@ function setOv(m) {
 document.getElementById("ov-both").onclick = () => setOv("both");
 document.getElementById("ov-box").onclick = () => setOv("box");
 document.getElementById("ov-off").onclick = () => setOv("off");
-if (!SP) { ["ov-both","ov-box","ov-off"].forEach(id => document.getElementById(id).style.display = "none"); }
+if (!SP) {
+  document.getElementById("ov-both").style.display = "none";
+  if (HASBOX) setOv("box");
+  else ["ov-box","ov-off"].forEach(id => document.getElementById(id).style.display = "none");
+}
 
 function setView(m) {
   viewMode = m;
@@ -606,8 +673,55 @@ window.addEventListener("keydown", e => {
   else if (e.key.toLowerCase() === "f") setView(viewMode === "sbs" ? "flick" : "sbs");
 });
 
+const EXP = D.explanation;
+if (EXP && (EXP.headline || (EXP.observations && EXP.observations.length))) {
+  document.getElementById("explain-card").style.display = "";
+  const om = EXP.outcome_match || "uncertain";
+  const hdr = document.getElementById("explain-hdr");
+  hdr.innerHTML = `VLM Explanation <span class="muted">(${EXP.model || "local VLM"})</span>` +
+    `<span class="exp-badge exp-${om}">${om.toUpperCase()}</span>`;
+  document.getElementById("explain-head").textContent = EXP.headline || "";
+  if (EXP.root_cause && EXP.root_cause.toLowerCase() !== "none") {
+    const cEl = document.getElementById("explain-cause");
+    cEl.style.display = "";
+    cEl.innerHTML = `<b>Root cause:</b> `;
+    cEl.appendChild(document.createTextNode(EXP.root_cause));
+  }
+  const boxedItems = D.items.filter(it => !it.info && it.box &&
+    ["OBJECT DIFF","END DIFF","MISSING OUTCOME","EXTRA CHANGE","WRONG PLACE","OBJECT LOST"].includes(it.kind));
+  const objsEl = document.getElementById("explain-objs");
+  (EXP.object_diffs || []).forEach(od => {
+    const btn = document.createElement("button");
+    btn.className = "exp-obj-btn";
+    const bid = od.box_id != null ? Number(od.box_id) : null;
+    const tag = bid ? `<span class="tag" style="background:#0d9488">#${bid}</span>` : `<span class="tag" style="background:#64748b">OBJ</span>`;
+    btn.innerHTML = `${tag}<span><b></b> <span></span></span>`;
+    btn.querySelector("b").textContent = od.object || "Object";
+    btn.querySelector("span > span").textContent = od.what_happened ? `— ${od.what_happened}` : "";
+    const targetIt = (bid && bid >= 1 && bid <= boxedItems.length) ? boxedItems[bid - 1] : null;
+    if (targetIt) {
+      btn.onclick = () => {
+        pinnedBox = targetIt.box; pinnedColor = targetIt.color; pinnedLabel = od.object || targetIt.label;
+        pinnedTrack = targetIt.track || null; pinnedMissing = Boolean(targetIt.missing); pinnedHideHeat = false;
+        show(targetIt.jump, { keepPin: true });
+      };
+    } else {
+      btn.style.cursor = "default";
+    }
+    objsEl.appendChild(btn);
+  });
+  const obsEl = document.getElementById("explain-obs");
+  (EXP.observations || []).forEach(o => {
+    const li = document.createElement("li");
+    li.textContent = o;
+    obsEl.appendChild(li);
+  });
+}
+
 drawSpark();
-const firstExec = D.items.find(it => !it.info);
-show(firstExec ? firstExec.jump : 0);
+const OUTCOME_KINDS = new Set(["OBJECT DIFF", "END DIFF", "ARM DIFF", "MISSING OUTCOME", "EXTRA CHANGE", "WRONG PLACE", "OBJECT LOST"]);
+const firstOutcome = D.items.find(it => !it.info && OUTCOME_KINDS.has(it.kind));
+const firstExec = firstOutcome || D.items.find(it => !it.info);
+show(firstOutcome ? (n - 1) : (firstExec ? firstExec.jump : 0));
 </script></body></html>
 """

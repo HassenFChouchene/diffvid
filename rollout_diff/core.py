@@ -33,15 +33,24 @@ def _resize(f, size, width):
     return cv2.resize(f, (width, round(h * width / w)), interpolation=cv2.INTER_AREA)
 
 
-def _read(cap, first, n, step, size, width):
-    cap.set(cv2.CAP_PROP_POS_FRAMES, first)
-    frames = []
-    for k in range(n):
-        ok, f = cap.read()
-        if not ok:
-            break
-        if k % step == 0:
+def _read(cap, first, n, step, size, width, source=None):
+    try:
+        if first > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, first)
+        frames = []
+        for k in range(n):
+            if k % step != 0:
+                if not cap.grab():
+                    break
+                continue
+            ok, f = cap.read()
+            if not ok:
+                break
             frames.append(cv2.cvtColor(_resize(f, size, width), cv2.COLOR_BGR2RGB))
+    finally:
+        cap.release()
+    if not frames:
+        raise ValueError(f"Could not read any frames from video: {source or '<video>'}")
     return np.stack(frames)
 
 
@@ -50,18 +59,30 @@ def episode_frames(ep, fps=10, size=224, root=None, cam="side", width=384):
     resampled to `fps`. size: squash to size x size; size=None keeps aspect at `width`."""
     from .hub import resolve_lerobot_episode
     meta = resolve_lerobot_episode(root, int(ep), cam=cam)
-    cap = cv2.VideoCapture(str(meta["video_path"]))
+    vpath = Path(meta["video_path"])
+    if not vpath.exists():
+        raise FileNotFoundError(f"Episode video file not found: {vpath}")
+    cap = cv2.VideoCapture(str(vpath))
+    if not cap.isOpened():
+        cap.release()
+        raise ValueError(f"Could not open video file: {vpath}")
     src_fps = meta["src_fps"] or cap.get(cv2.CAP_PROP_FPS) or fps
     length = meta["length"] if meta["length"] is not None else int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    return _read(cap, meta["first_frame"], length, max(1, round(src_fps / fps)), size, width)
+    return _read(cap, meta["first_frame"], length, max(1, round(src_fps / fps)), size, width, source=vpath)
 
 
 def video_frames(path, fps=10, size=224, width=384):
     """RGB frames of a whole video file, resampled to `fps`."""
-    cap = cv2.VideoCapture(str(path))
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Video file not found: {path}")
+    cap = cv2.VideoCapture(str(p))
+    if not cap.isOpened():
+        cap.release()
+        raise ValueError(f"Could not open video file: {path}")
     src_fps = cap.get(cv2.CAP_PROP_FPS) or fps
     n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    return _read(cap, 0, n, max(1, round(src_fps / fps)), size, width)
+    return _read(cap, 0, n, max(1, round(src_fps / fps)), size, width, source=p)
 
 
 def load_run(spec, fps=10, cam="side"):
@@ -650,13 +671,24 @@ def start_scene_score(first_a, first_b, first_ga=None, first_gb=None, rad=1):
 
 def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
             spatial_thr=SPATIAL_END_THR, mid_thr=SPATIAL_MID_THR, robot=None,
-            channels=False, arm_diff=False, track=False, spec_a=None, spec_b=None, goods=None):
+            channels=False, arm_diff=False, track=False, spec_a=None, spec_b=None, goods=None, log=None):
     """Line up run B against run A (frames, or fingerprints from `fingerprints` to skip the model).
     Returns a dict with the path, labels, grouped items, trims, and (when full patches are available)
     spatial diff maps + SETUP DIFF / MID-RUN DIFF / END DIFF items. `robot`: a robot cut-out model (see
     `robot_cover`); the spatial diff then skips the cells the robot covers. When `channels=True`, also runs
     the OBJECT DIFF (32x32 robot-free plates) and LeRobot joint-state ARM DIFF (plus visual arm-mask
     diff when `arm_diff=True`, and LocoTrack-S Apache-2.0 point-track enrichment when `track=True`)."""
+    _log = log or (lambda _msg: None)
+    dev_note = ""
+    if log is not None and not (isinstance(fa, tuple) and isinstance(fb, tuple)):
+        try:
+            import torch
+            dev_note = f" on {torch.cuda.get_device_name(0)}" if torch.cuda.is_available() else " on CPU"
+        except Exception:
+            pass
+    _log(f"Stage: extracting DINOv2-small fingerprints{dev_note} "
+         f"(A: {len(fa[0]) if isinstance(fa, tuple) else len(fa)} frames, "
+         f"B: {len(fb[0]) if isinstance(fb, tuple) else len(fb)} frames) ...")
     ga, pa = _fp(fa)
     gb, pb = _fp(fb)
     ends = dict(first_a=pa[0], first_b=pb[0], last_a=pa[-1], last_b=pb[-1])  # patch tokens for start/end checks
@@ -666,38 +698,72 @@ def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
         f"Start scenes differ (frame-0 patch mean {start_mean:.2f}, global {start_glob:.2f}) — "
         "runs appear to have different starting layouts; rollout-diff works best on same-scene pairs."
     ) if (start_mean >= START_SCENE_MEAN_THR or start_glob >= START_SCENE_GLOBAL_THR) else None
+    _log(f"  fingerprints ready (start-scene diff {start_diff:.2f})")
     if fp == "residual":
         ga, gb = residual_fp(pa, pb)
     alike = ALIKE[fp] if alike is None else alike
     idle = IDLE[fp] if idle is None else idle
     lag = max(1, fps // 10)
+    _log("Stage: trimming idle edges & DTW time alignment ...")
     sa, ea = trim_idle(ga, thr=idle, lag=lag)
     sb, eb = trim_idle(gb, thr=idle, lag=lag)
     D = 1 - ga[sa:ea] @ gb[sb:eb].T
     path = dtw(D)
     hunks = label(path, D, alike)
+    tim_items = group_hunks(hunks, path)
+    _log(f"  aligned {len(path)} steps (active A {sa / fps:.1f}-{ea / fps:.1f}s, "
+         f"B {sb / fps:.1f}-{eb / fps:.1f}s, {len(tim_items)} timing hunk(s))")
     sp = None
     if spatial and len(pa) == len(ga) and len(pb) == len(gb) and pa.ndim == 3 and pa.shape[1] == 256:
         la = lab_grid(fa) if isinstance(fa, np.ndarray) else None
         lb = lab_grid(fb) if isinstance(fb, np.ndarray) else None
         ra = rb = None
+        kf_a = kf_b = None
         if robot is not None and isinstance(fa, np.ndarray) and isinstance(fb, np.ndarray):
+            _log("Stage: segmenting robot arm masks (A & B) ...")
             ra, rb = robot_cover(robot, fa), robot_cover(robot, fb)
+        elif channels and isinstance(fa, np.ndarray) and isinstance(fb, np.ndarray):
+            from .robot_mask import estimate_robot_cover
+            _log("Stage: segmenting robot arm masks (built-in Apache-2.0 Grounding DINO + SAM 2.1) ...")
+            ra, kf_a = estimate_robot_cover(fa, log=_log, return_keyframes=True)
+            rb, kf_b = estimate_robot_cover(fb, log=_log, return_keyframes=True)
+        _log("Stage: computing 16x16 spatial visual diff (DINOv2 + CIE Lab) ...")
         sp = spatial_diff(pa, pb, path, (sa, ea), (sb, eb), fps, la=la, lb=lb,
                           end_thr=spatial_thr, mid_thr=mid_thr, ra=ra, rb=rb)
+        _log(f"  spatial diff ready (end score {sp['end_score']:.2f}, {len(sp['items'])} spot(s))")
         if channels and isinstance(fa, np.ndarray) and isinstance(fb, np.ndarray):
             from .arm_diff import compare_arms
             from .object_diff import compare_objects, merge_channel_items
             stub = dict(path=path, trim_a=(sa, ea), trim_b=(sb, eb), fps=fps)
-            extra_g = [(gf, robot_cover(robot, gf) if robot is not None else None)
-                       for gf in (goods or []) if isinstance(gf, np.ndarray)]
-            obj_items = compare_objects(fa, fb, stub, mask_model=robot, ra=ra, rb=rb, extra_goods=extra_g)
+            extra_g = []
+            for gf in (goods or []):
+                if not isinstance(gf, np.ndarray):
+                    continue
+                if robot is not None:
+                    gr = robot_cover(robot, gf)
+                else:
+                    from .robot_mask import estimate_robot_cover
+                    gr = estimate_robot_cover(gf, log=_log)
+                extra_g.append((gf, gr))
+            _log(f"Stage: running 32x32 robot-free OBJECT DIFF"
+                 + (f" (+{len(extra_g)} extra good ref(s))" if extra_g else "") + " ...")
+            obj_items = compare_objects(fa, fb, stub, mask_model=robot, ra=ra, rb=rb,
+                                        extra_goods=extra_g, log=_log, kf_a=kf_a, kf_b=kf_b)
+            _log(f"  found {len(obj_items)} object diff(s)")
             if track and obj_items:
                 from .point_diff import enrich_object_diffs
+                _log(f"Stage: tracking {len(obj_items)} differing object(s) with LocoTrack-S ...")
+                prev_det = [it.get("detail", "") for it in obj_items]
                 obj_items = enrich_object_diffs(fa, fb, obj_items, stub, ra=ra, rb=rb)
+                n_ann = sum(1 for old_d, it in zip(prev_det, obj_items) if it.get("detail", "") != old_d)
+                n_arr = sum(1 for it in obj_items if it.get("track"))
+                _log(f"  LocoTrack-S tracked {n_ann}/{len(obj_items)} object(s) ({n_arr} motion arrow(s))")
+            elif track:
+                _log("Stage: skipping LocoTrack-S (no differing objects to track)")
             merged = merge_channel_items(sp["items"], obj_items=obj_items, fps=fps)
             has_end = any(it["kind"] in ("END DIFF", "OBJECT DIFF") for it in merged)
             extra_ra = [gr for _, gr in extra_g if gr is not None]
+            _log("Stage: checking ARM DIFF & merging channels ...")
             arm_items = compare_arms(fa, fb, stub, ra=ra, rb=rb, pa=pa, pb=pb, la=la, lb=lb,
                                      spec_a=spec_a, spec_b=spec_b, has_end_diff=has_end,
                                      joints_only=not arm_diff, extra_ra=extra_ra)
@@ -705,7 +771,8 @@ def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
             merged.sort(key=lambda it: (0 if it["kind"] == "SETUP DIFF" else 1, it["step"]))
             sp["items"] = merged
             sp["peaks"] = _build_peaks(merged, sp["heat"].astype(np.float32) / 255.0, fps, len(path))
-    return dict(path=path, hunks=hunks, items=group_hunks(hunks, path), trim_a=(sa, ea), trim_b=(sb, eb),
+            _log(f"  channels merged ({len(arm_items)} arm diff(s) -> {len(merged)} total visual item(s))")
+    return dict(path=path, hunks=hunks, items=tim_items, trim_a=(sa, ea), trim_b=(sb, eb),
                 len_a=len(ga), len_b=len(gb), fps=fps, fp=fp, alike=alike,
                 cost=[float(D[p]) for p in path], spatial=sp,
                 spatial_items=sp["items"] if sp else [],

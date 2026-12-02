@@ -156,8 +156,8 @@ def enrich_object_diffs(fa, fb, items, res, ra=None, rb=None, max_frames=64, mod
     """Enrich detected OBJECT DIFF items with LocoTrack-S point trajectories (zero extra false items).
 
     Queries a 3x3 cluster inside each OBJECT DIFF box backward from t=end in B (and in A for
-    'did not change in B' items) in one single GPU pass (~1 s), appending plain-English trajectory
-    facts and attaching `track` polylines for HTML arrow overlays.
+    'did not change in B' / 'not placed here in B' items) in one single GPU pass (~1 s), appending
+    plain-English trajectory facts and attaching `track` polylines for HTML/MP4 arrow overlays.
     """
     if fb is None or not items:
         return items
@@ -178,8 +178,8 @@ def enrich_object_diffs(fa, fb, items, res, ra=None, rb=None, max_frames=64, mod
             start_b = len(q_b)
             q_b.extend(pts)
             map_b[k] = list(range(start_b, len(q_b)))
-        # Also track A backward from end when B didn't change / removed here (sees A placing/clearing it!)
-        if ("did not change in B" in detail or "removed / missing" in detail) and fa is not None:
+        # Also track A backward from end when B didn't change / removed / didn't place here (sees A placing/clearing it!)
+        if ("did not change in B" in detail or "not placed here in B" in detail or "removed / missing" in detail) and fa is not None:
             start_a = len(q_a)
             q_a.extend(pts)
             map_a[k] = list(range(start_a, len(q_a)))
@@ -211,7 +211,7 @@ def enrich_object_diffs(fa, fb, items, res, ra=None, rb=None, max_frames=64, mod
             elif st_a is not None and st_a["net_disp"] >= 0.08:
                 t_txt = f" at A {st_a['moved_at_s']:.1f} s" if st_a["moved_at_s"] is not None else ""
                 it["detail"] = f"{it.get('detail', '')} · A moved object here{t_txt} (dist {st_a['net_disp']:.2f}); B stationary"
-            else:
+            elif "not placed here in B" not in it.get("detail", ""):
                 it["detail"] = f"{it.get('detail', '')} · tracked stationary in B (never cleared)"
         elif st_a is not None and (st_a["net_disp"] >= 0.08 or st_a["moved_at_s"] is not None):
             t_txt = f" at A {st_a['moved_at_s']:.1f} s" if st_a["moved_at_s"] is not None else ""

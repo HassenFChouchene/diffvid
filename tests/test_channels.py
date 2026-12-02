@@ -190,11 +190,19 @@ def test_multiref_does_not_cancel_unmoved_object_with_shifted_start():
     pl = dict(start_plate=dummy_im, end_plate=dummy_im, valid_start=valid, valid_end=valid, valid_world=valid)
     res = dict(fps=10, path=[(i, i) for i in range(20)], trim_a=(0, 20), trim_b=(0, 20))
 
-    # 1-ref (A only) gets cancelled by d_start at [14:20, 14:20] because A didn't have a plate there at t=0
-    assert compare_objects(None, None, res, plates_tokens=(pl, pl, Fa0, Fa1, Fb0, Fb1)) == []
-    # Multi-ref (A + G2) sees both good runs cleared the table -> catches B's unmoved plate cleanly!
-    multi = compare_objects(None, None, res, plates_tokens=(pl, pl, Fa0, Fa1, Fb0, Fb1),
-                            extra_goods_tokens=[(pl, Fg0, Fg1)])
+    # 1-ref (A only) NOW rescues the shifted-start unmoved plate via object-centric matching!
+    single = compare_objects(None, None, res, plates_tokens=(pl, pl, Fa0, Fa1, Fb0, Fb1))
+    assert len(single) == 1 and "did not move in B" in single[0]["detail"]
+    # Multi-ref (A + G2) ALSO catches it even when B's unmoved object looks completely different from A's object
+    other_vec = rng.standard_normal(16).astype(np.float32)
+    other_vec -= np.dot(other_vec, bg_vec) * bg_vec
+    other_vec /= np.linalg.norm(other_vec)
+    Fg0_o, Fb0_o = bg.copy(), bg.copy()
+    Fg0_o[:, 14:20, 14:20] = other_vec
+    Fb0_o[:, 14:20, 14:20] = other_vec
+    assert compare_objects(None, None, res, plates_tokens=(pl, pl, Fa0, Fa1, Fb0_o, Fb0_o)) == []
+    multi = compare_objects(None, None, res, plates_tokens=(pl, pl, Fa0, Fa1, Fb0_o, Fb0_o),
+                            extra_goods_tokens=[(pl, Fg0_o, Fg1)])
     assert len(multi) == 1
     assert 0.35 <= multi[0]["box"][0] <= 0.50 and 0.35 <= multi[0]["box"][1] <= 0.50
 
@@ -224,3 +232,18 @@ def test_multiref_stuck_arm_fires_only_when_all_good_runs_return_home():
     # When good runs disagree on end pose (G2 ends elsewhere), auto-skip -> 0 false alarms!
     rg_var = rb_stuck.copy()
     assert compare_arms(fa, fa, res, ra=ra, rb=rb_stuck, has_end_diff=False, joints_only=True, extra_ra=[rg_var]) == []
+
+
+def test_compare_objects_accepts_build_plates_dict_without_valid_end():
+    """Public --channels mode (no --mask-model) uses build_plates() which sets valid_world (not valid_end)."""
+    rng = np.random.default_rng(19)
+    bg_vec = rng.standard_normal(16).astype(np.float32)
+    bg_vec /= np.linalg.norm(bg_vec)
+    bg = np.broadcast_to(bg_vec, (32, 32, 16)).copy()
+    Fa0, Fa1, Fb0, Fb1 = bg.copy(), bg.copy(), bg.copy(), bg.copy()
+    Fb1[12:18, 12:18] = -bg_vec
+    dummy_im = np.zeros((64, 64, 3), np.uint8)
+    pl_world_only = dict(start_plate=dummy_im, end_plate=dummy_im, valid_world=np.ones((64, 64), bool))
+    res = dict(fps=10, path=[(i, i) for i in range(15)], trim_a=(0, 15), trim_b=(0, 15))
+    items = compare_objects(None, None, res, plates_tokens=(pl_world_only, pl_world_only, Fa0, Fa1, Fb0, Fb1))
+    assert len(items) == 1 and items[0]["kind"] == "OBJECT DIFF"

@@ -22,12 +22,45 @@ def _hex_bgr(hex_str, default=(72, 29, 225)):
 def _draw_pill(img, text, x, y, bg_bgr, fg_bgr=(255, 255, 255), scale=0.48, thick=1):
     (tw, th), bl = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
     pad_x, pad_y = 7, 4
+    x = max(2, min(img.shape[1] - tw - 2 * pad_x - 2, x))
+    y = max(2, min(img.shape[0] - th - 2 * pad_y - 2, y))
     x1 = min(img.shape[1] - 2, x + tw + 2 * pad_x)
     y1 = min(img.shape[0] - 2, y + th + 2 * pad_y)
     cv2.rectangle(img, (x, y), (x1, y1), bg_bgr, -1)
     cv2.putText(img, text, (x + pad_x, y + pad_y + th - 1), cv2.FONT_HERSHEY_SIMPLEX,
                 scale, fg_bgr, thick, cv2.LINE_AA)
     return x1 - x
+
+
+def _draw_dashed_rect(img, p0, p1, color, thick=2, dash=7, gap=5):
+    x0, y0 = p0
+    x1, y1 = p1
+    for a, b in (((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))):
+        dist = float(np.hypot(b[0] - a[0], b[1] - a[1]))
+        if dist < 1:
+            continue
+        dx, dy = (b[0] - a[0]) / dist, (b[1] - a[1]) / dist
+        pos = 0.0
+        while pos < dist:
+            e = min(dist, pos + dash)
+            cv2.line(img, (int(round(a[0] + dx * pos)), int(round(a[1] + dy * pos))),
+                     (int(round(a[0] + dx * e)), int(round(a[1] + dy * e))), color, thick, cv2.LINE_AA)
+            pos += dash + gap
+
+
+def _draw_dashed_poly(img, pts, color, thick=2, dash=6, gap=5):
+    for i in range(1, len(pts)):
+        a, b = pts[i - 1], pts[i]
+        dist = float(np.hypot(b[0] - a[0], b[1] - a[1]))
+        if dist < 1:
+            continue
+        dx, dy = (b[0] - a[0]) / dist, (b[1] - a[1]) / dist
+        pos = 0.0
+        while pos < dist:
+            e = min(dist, pos + dash)
+            cv2.line(img, (int(round(a[0] + dx * pos)), int(round(a[1] + dy * pos))),
+                     (int(round(a[0] + dx * e)), int(round(a[1] + dy * e))), color, thick, cv2.LINE_AA)
+            pos += dash + gap
 
 
 def render_diff_frames(res, fa, fb, name_a="A", name_b="B", min_s=1.0, floor_items=None,
@@ -84,13 +117,20 @@ def render_diff_frames(res, fa, fb, name_a="A", name_b="B", min_s=1.0, floor_ite
                 x0, y0, x1, y1 = box
                 p0 = (int(x0 * pw), int(y0 * ph))
                 p1 = (int(x1 * pw), int(y1 * ph))
-                cv2.rectangle(img_b, p0, p1, it["_bgr"], 2)
-                _draw_pill(img_b, it["kind"], p0[0], max(2, p0[1] - 18), it["_bgr"], scale=0.38, thick=1)
+                is_missing = ("not placed" in it["text"] or "removed / missing" in it["text"])
+                tag = it.get("object_name") or it["kind"]
+                pill_y = p0[1] - 18 if p0[1] >= 22 else (p0[1] + 28 if p0[0] < 95 else p0[1] + 4)
+                if is_missing:
+                    _draw_dashed_rect(img_b, p0, p1, it["_bgr"], thick=2)
+                    _draw_pill(img_b, tag, p0[0], pill_y, it["_bgr"], scale=0.38, thick=1)
+                else:
+                    cv2.rectangle(img_b, p0, p1, it["_bgr"], 2)
+                    _draw_pill(img_b, tag, p0[0], pill_y, it["_bgr"], scale=0.38, thick=1)
                 tr = it.get("track")
                 if tr and len(tr) >= 2:
                     pts = np.array([[int(x * pw), int(y * ph)] for x, y in tr], np.int32)
                     cv2.polylines(img_b, [pts], False, (21, 204, 250), 2, cv2.LINE_AA)
-                    cv2.circle(img_b, tuple(pts[0]), 3, (21, 204, 250), -1)
+                    cv2.circle(img_b, tuple(pts[0]), 3, (94, 197, 34), -1)
                     cv2.arrowedLine(img_b, tuple(pts[-2]), tuple(pts[-1]), (21, 204, 250), 2, tipLength=0.45)
             elif it["kind"] in ("MORE TIME", "LESS TIME", "SKIPPED", "ENDS EARLY"):
                 short_t = it["text"].split(":")[0][:36]
@@ -126,6 +166,7 @@ def render_diff_frames(res, fa, fb, name_a="A", name_b="B", min_s=1.0, floor_ite
         cv2.line(canvas, (cx, ty0 - 2), (cx, ty1 + 2), (255, 255, 255), 2)
 
         cap = live_texts[0] if live_texts else f"{Path(str(name_a)).name}  vs  {Path(str(name_b)).name}"
+        cap = cap.replace("\u2192", "->").replace("\u00b7", "|").replace("\u2014", "-")
         if len(cap) > 95:
             cap = cap[:92] + "..."
         cv2.putText(canvas, cap, (10, total_h - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (226, 232, 240), 1, cv2.LINE_AA)

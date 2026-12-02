@@ -74,3 +74,21 @@ def test_python_api_diff_and_wandb_logging(monkeypatch, tmp_path):
     d.log_wandb(prefix="eval")
     assert logged["eval/n_diffs"] == 2 and logged["eval/active_delta_s"] == 0.6
     assert logged["eval/report"][0] == "HTML" and logged["eval/report"][1] > 500
+
+
+def test_missing_video_gives_clean_error_and_compare_logs(tmp_path):
+    import pytest
+    from rollout_diff.core import compare, video_frames
+
+    with pytest.raises(FileNotFoundError, match="Video file not found"):
+        video_frames(tmp_path / "does_not_exist.mp4")
+
+    rng = np.random.default_rng(0)
+    ga = rng.normal(size=(12, 16)).astype(np.float32)
+    ga /= np.linalg.norm(ga, axis=1, keepdims=True)
+    pa = rng.normal(size=(12, 256, 16)).astype(np.float32)
+    pa /= np.linalg.norm(pa, axis=-1, keepdims=True)
+    msgs = []
+    compare((ga, pa), (ga.copy(), pa.copy()), fps=10, log=msgs.append)
+    joined = "\n".join(msgs)
+    assert "DINOv2-small" in joined and "DTW" in joined and "spatial visual diff" in joined

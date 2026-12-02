@@ -73,6 +73,38 @@ def _sam2_video():
     return proc, mod.to(dev, dtype=dtype).eval(), dev, dtype
 
 
+@functools.lru_cache(maxsize=1)
+def _sam3(ckpt=None):
+    """Load unified SAM 3 video model (shared backbone for Sam3Processor detector + Sam3TrackerPredictor)."""
+    from pathlib import Path
+    import torch
+    from sam3.model_builder import build_sam3_video_model
+    from sam3.model.sam3_image_processor import Sam3Processor
+
+    ckpt = ckpt or os.environ.get("SAM3_CKPT") or None
+    if not ckpt:
+        for cand in (
+            "/content/drive/MyDrive/rollout_colab/sam3.pt",
+            "/content/sam3.pt",
+        ):
+            if Path(cand).is_file():
+                ckpt = cand
+                break
+    if ckpt and not Path(ckpt).is_file():
+        raise FileNotFoundError(f"SAM 3 checkpoint not found: {ckpt}")
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    mod = build_sam3_video_model(
+        checkpoint_path=ckpt,
+        load_from_HF=(ckpt is None),
+        device=dev,
+    )
+    mod = mod.to(dev).eval()
+    tracker = mod.tracker
+    tracker.backbone = mod.detector.backbone
+    proc = Sam3Processor(mod.detector, device=dev, confidence_threshold=0.30)
+    return proc, tracker, dev
+
+
 def patch_tokens_reg(imgs):
     """(K, H, W, 3) uint8 RGB -> (K, G, G, 384) L2-normalized float32 DINOv2-reg patch tokens."""
     import torch

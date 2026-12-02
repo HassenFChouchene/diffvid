@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rollout-diff"
-version = "0.3.0"
-description = "A git diff for robot runs: compare two videos of the same robot job and say what changed in the world (moved, missing, extra, dropped) and in time (slower, skipped, ends early)."
+version = "1.0.0"
+description = "A git diff for robot runs: teach from a few good runs and check new rollouts (or diff two videos) for end-state, object-level, and timing failures — no VLM, no training, 100% Apache-2.0."
 readme = "README.md"
 license = {text = "Apache-2.0"}
 authors = [{name = "Hassen F. Chouchene"}]
@@ -20,12 +20,13 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Scientific/Engineering :: Image Recognition",
 ]
-dependencies = ["numpy", "opencv-python", "pillow", "torch", "pandas", "pyarrow", "huggingface-hub>=0.23"]
+dependencies = ["numpy", "scipy", "opencv-python", "pillow", "torch", "pandas", "pyarrow", "huggingface-hub>=0.23"]
 
 [project.optional-dependencies]
 objects = ["transformers>=4.40"]                  # --object: Grounding DINO tiny (Apache-2.0)
 track = ["einops"]                                # --track: LocoTrack-S point tracking (Apache-2.0)
-world = ["transformers>=4.51", "scipy"]           # --world-diff: SAM 2.1 + Grounding DINO + Hungarian (Apache-2.0)
+world = ["transformers>=4.51", "scipy"]           # --world-diff / teach / check --objects: SAM 2.1 + Grounding DINO (Apache-2.0)
+explain = ["transformers>=4.49", "accelerate", "qwen-vl-utils"]  # --explain: local HF VLM (or use Ollama with 0 extra deps)
 
 [project.urls]
 Homepage = "https://github.com/HassenFChouchene/diffvid"
