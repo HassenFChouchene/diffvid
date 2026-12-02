@@ -468,8 +468,8 @@ def teach(states, runs=(), task="", log=print):
                             LEFT_FLOOR=LEFT_FLOOR, LEFT_MARGIN=LEFT_MARGIN, SHORT_FRAC=SHORT_FRAC,
                             OBJ_THR=OBJ_THR, WRONG_MARGIN=WRONG_MARGIN))
     if log:
-        log(f"taught from {n} good runs: {len(zones)} zone(s) "
-            + ", ".join(f"zone {z['id']} ({z['where']}) receives in {z['receives_in']}/{n} runs, fill {min(z['fills'])}-{max(z['fills'])} cells"
+        log(f"taught from {n} good runs: {len(zones)} region(s) "
+            + ", ".join(f"region {z['id']} ({z['where']}) receives in {z['receives_in']}/{n} runs, fill {min(z['fills'])}-{max(z['fills'])} cells"
                         for z in meta["zones"]))
     self_bg = _learn_self_bg(states, zones, changed)
     return dict(meta=meta, E_bank=np.stack(E_bank).astype(np.float16), Ve_bank=np.stack(Ve_bank),
@@ -983,7 +983,7 @@ def write_report(model, results, out):
     """One self-contained HTML page: what was taught, then every checked run with its claims and evidence."""
     import html as H
     meta = model["meta"]
-    zl = "".join(f"<li>zone {z['id']} ({z['where']}): receives things in {z['receives_in']}/{meta['n_runs']} good runs, "
+    zl = "".join(f"<li>region {z['id']} ({z['where']}): receives things in {z['receives_in']}/{meta['n_runs']} good runs, "
                  f"{min(z['fills'])}-{max(z['fills'])} changed cells</li>" for z in meta["zones"]) or "<li>no zone found</li>"
     cards = []
     li = lambda c: f"<li><b>{H.escape(c['kind'])}</b> {H.escape(c['text'])}<br><span class=ev>{H.escape(c['evidence'])}</span></li>"
@@ -1096,7 +1096,7 @@ def main_teach(argv):
             f"{p['colour']} from {where([*p['start'], *p['start']])} "
             + ("ends on what stood there at the start" if p["rel"] == "anchor" else
                f"ends at object {p['rel']}" if p["rel"] is not None else
-               f"ends in zone {p['zone_id'] + 1}" if p.get("zone_id") is not None else
+               f"ends in region {p['zone_id'] + 1}" if p.get("zone_id") is not None else
                f"ends within {p['bar']:.2f} of good-run spots")
             for p in model["meta"]["objects"]["objects"]) or "none"), flush=True)
     if len(runs) >= 4:                                              # timing needs a reference + 3 good runs

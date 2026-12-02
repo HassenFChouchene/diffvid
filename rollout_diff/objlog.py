@@ -781,10 +781,10 @@ def check_objects(taught, log, zones=None, zone_failed=None):
                 where_ok = f"next to the {q['colour']} thing, as in every good run"
             else:
                 d = min(dist(end, x) for x in p["ends"].values()) if p["ends"] else 0.0
-                where_ok = f"in zone {z_id + 1}" if z_id is not None else "where good runs put it"
+                where_ok = f"in region {z_id + 1}" if z_id is not None else "where good runs put it"
         else:
             d = min(dist(end, x) for x in p["ends"].values()) if p["ends"] else 0.0
-            where_ok = f"in zone {z_id + 1}" if z_id is not None else "where good runs put it"
+            where_ok = f"in region {z_id + 1}" if z_id is not None else "where good runs put it"
 
         # STILL HELD: only flag if NOT already placed inside its passing target ROI or within target bar
         if o["held"] and not p["held_ok"] and o.get("arm_cover", 1.0) >= HELD_COVER:
