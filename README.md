@@ -22,31 +22,32 @@ plus where the new run is slower. It names <i>where</i> and <i>when</i>, not <i>
   <a href="https://colab.research.google.com/github/HassenFChouchene/diffvid/blob/main/examples/rollout_diff_colab.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab" valign="middle"></a>
 </p>
 
-<img src="docs/world_spin_cube_falls.gif" width="640" alt="A good run and a failed run side by side: the cube falls off, SAM 2.1 follows it to the table, the basket stays empty">
+<img src="docs/v1_hero_spin_table.gif" width="680" alt="A taught good run and a failed run side by side: the cube is knocked onto the table, SAM 2.1 tracks its trajectory, and the basket stays empty">
 
-<sub><b>What happened:</b> in run B the cube is knocked off the turntable and lands on the table.<br>
-<b>What rollout-diff reports:</b> an object leaves its spot at 4.8 s (followed with SAM 2.1, shown in slow motion),
-a new change appears on the table at 5.2 s (<code>EXTRA CHANGE</code>), and the change A made in the basket never happens
-(<code>MISSING OUTCOME</code>).</sub>
+<sub><b>What happened:</b> in run B the cube is knocked off the turntable onto the table and never reaches the basket.<br>
+<b>What rollout-diff v1.0.0 reports:</b> SAM 2.1 tracks the cube from the turntable to the table (<code>NOT PLACED</code>),
+flags the extra object on the table (<code>UNEXPECTED</code>), and marks the untouched basket (<code>INCOMPLETE</code>).</sub>
 
 </div>
 
 ```text
-$ rollout-diff good.mp4 failed.mp4 --world-diff --out report.html
-  MISSING OUTCOME  world change in A (appeared, 21 cells) did not happen in B
-  EXTRA CHANGE     extra world change in B (appeared, 22 cells) absent in A (starts around B 5.2 s)
-  MID-RUN DIFF     B: leaves its spot at 4.8 s, in view to the end
-  LESS TIME        -3.3 s at A 8.9-12.3 s (B faster)
+$ rollout-diff teach good_runs/ --objects --out spin.teach
+$ rollout-diff check spin.teach fail_00.mp4 --objects --out report.html
+  FAIL
+  UNEXPECTED   cyan area here (bottom) at the end; differs from all 5 good runs (unusual from B 5.1 s)
+  INCOMPLETE   region 1 (top) changed much less than in good runs (0 changed cells; good runs 11-19)
+  NOT PLACED   the cyan thing from top-left ends bottom, not in zone 1 (SAM 2.1 track)
+  LESS TIME    -3.3 s at A 8.9-12.3 s (B faster)
 ```
 
 ## What it finds
 
 | | |
 | :---: | :---: |
-| ![An object leaves the picture in B](docs/world_spin_dropped.gif) | ![A new change next to the glass in B](docs/world_coffee_spill.gif) |
-| **What happened:** the cube flies out of the picture. **Reported:** `OBJECT LOST`, the followed object is no longer seen after 5.7 s, and `MISSING OUTCOME` in the basket | **What happened:** coffee is spilled next to the glass. **Reported:** `EXTRA CHANGE`, a new change next to the glass at 10.3 s; the glass itself is `SAME OUTCOME` |
-| ![Two good runs: no difference](docs/world_spin_good_pair.gif) | ![Timing: a part of A is skipped in B](docs/spin_fail01.gif) |
-| **What happened:** two good runs; the arm moves differently and the cube lands a bit elsewhere. **Reported:** no difference | **What happened:** the block is never carried to the basket. **Reported (timing):** `SKIPPED`, B skips A 6.1–7.9 s |
+| ![Dual-arm groceries sorting: both items placed into the wrong bins](docs/v1_groceries_wrong_bin.gif) | ![Unseen blind ACT piling glasses: tipped cup beside target](docs/v1_glasses_not_placed.gif) |
+| **What happened:** dual-arm robot swaps two grocery items into each other's bins (`BotFails`). **Reported:** `WRONG TARGET` ×2 with SAM 2.1 tracks into both wrong bins + `WRONG LAYOUT` | **What happened:** unseen blind ACT policy rollout (`kantine/piling_glasses`) tips the red cup beside the target cup. **Reported:** `NOT PLACED` with SAM 2.1 track + `SLOW STEP` |
+| ![Spinning table: cube slides off table out of view](docs/v1_spin_dropped.gif) | ![Unseen blind good run: clean PASS with zero false alarms](docs/v1_glasses_good_pass.gif) |
+| **What happened:** the block leaves the turntable and slides off the top edge out of frame. **Reported:** `DROPPED` at 9.6 s (SAM 2.1 track) + `INCOMPLETE` in the basket | **What happened:** unseen blind good run (`kantine/piling_glasses`) with shifted cup spot and different arm path. **Reported:** `PASS · 0 FAILURES` |
 
 | Item | Meaning |
 | :--- | :--- |
@@ -127,7 +128,7 @@ d.save_video("diff.gif")      # shareable .mp4 or .gif clip
 
 If the two runs start from different layouts (frame 0 differs), rollout-diff automatically prints a **`Start scenes differ`** warning and adds a banner to the HTML report so layout differences are never mistaken for execution bugs.
 
-The HTML report shows both runs side by side, in sync, with a timeline and a heatmap of every difference:
+The interactive HTML report shows both runs side by side in sync, with clickable findings, SAM 2.1 object trajectories, a difference heatmap, flicker view, and a timeline sparkline:
 
 ![HTML report](docs/report.png)
 
@@ -276,10 +277,8 @@ A person's timing varies by about ±0.15 s per second of task, and some good run
 
 | | |
 | :---: | :---: |
-| ![real failure: the block is never carried to the basket](docs/spin_fail01.gif) | ![tray: the reach takes 3 s longer](docs/tray_run11.gif) |
-| **Timing:** B never carries the block to the basket → SKIPPED | **Timing:** B spends 3 s longer on the first reach → MORE TIME |
-| ![lego: the gripper hovers before grasping](docs/lego_ep22.gif) | ![object check: the cube is knocked off the turntable](docs/spin_fail00_object.gif) |
-| **Timing** (`--min 0.5`): the gripper hovers 0.8 s longer before grasping | **Object check** (you name it: `--object cube --target basket`): "cube ends outside the basket; it arrives there at B 4.9 s" |
+| ![Spinning table: cube dropped at 5.6 s and run ends 8.5 s early](docs/v1_spin_ends_early.gif) | ![Blind ACT piling glasses: knocked cup and slow step](docs/v1_glasses_unexpected.gif) |
+| **Timing + object check (v1.0.0):** `+4.0 s MORE TIME`, `ENDS EARLY` (8.5 s not done), `DROPPED` at 5.6 s &amp; `INCOMPLETE` | **Timing + end-state check (v1.0.0):** `SLOW STEP` (+4.3 s slower), `UNEXPECTED` &amp; `NOT PLACED` on unseen blind ACT rollout |
 
 </details>
 

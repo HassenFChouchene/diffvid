@@ -114,9 +114,9 @@
     }
     .thumb {
       width: 100%;
-      aspect-ratio: 16 / 9;
-      object-fit: cover;
-      background: #000;
+      aspect-ratio: 2 / 1;
+      object-fit: contain;
+      background: #0f172a;
       display: block;
       border-bottom: 1px solid var(--line);
     }
@@ -146,8 +146,9 @@
       color: #fff;
       white-space: nowrap;
     }
-    .badge.diff { background: #ea580c; }
+    .badge.diff { background: #dc2626; }
     .badge.pass { background: #15803d; }
+    .badge.batch { background: #0e7490; }
     .desc {
       margin: 0;
       color: var(--muted);
@@ -167,8 +168,10 @@
       color: #fff;
       letter-spacing: .02em;
     }
-    .t-miss { background: #e11d48; }
-    .t-extra { background: #dc2626; }
+    .t-miss { background: #dc2626; }
+    .t-extra { background: #ea580c; }
+    .t-target { background: #c026d3; }
+    .t-layout { background: #0e7490; }
     .t-lost { background: #d97706; }
     .t-mid { background: #f97316; }
     .t-same { background: #15803d; }
@@ -190,162 +193,150 @@
 <body>
   <main>
     <header>
-      <div class="kicker">Live Interactive Reports &middot; Zero Install</div>
+      <div class="kicker">v1.0.0 Live Interactive Reports &middot; Zero Install</div>
       <h1>rollout-diff</h1>
       <p class="lead">
-        A git diff for robot runs. Click any report below to scrub both videos in sync,
-        click individual findings, toggle the difference heatmap, and inspect flicker view &mdash;
-        generated directly by the Apache-2.0 CLI with no LLM and no training.
+        A git diff for robot runs. Click any v1.0.0 report below to scrub both videos in sync,
+        click individual findings, inspect SAM 2.1 object trajectories, toggle the difference heatmap,
+        and use flicker view &mdash; 100% Apache-2.0 with no LLM and no training.
       </p>
       <div class="cta-row">
-        <code class="cmd">rollout-diff good.mp4 new.mp4 --world-diff --out report.html</code>
+        <code class="cmd">rollout-diff check task.teach eval_runs/ --objects --out check.html</code>
         <a class="gh-btn" href="https://github.com/HassenFChouchene/diffvid">GitHub Repository &rarr;</a>
       </div>
     </header>
 
     <section class="grid">
-      <a class="card" href="teach_check_glasses.html">
-        <img class="thumb" src="teach_check_thumb.jpg" alt="Teach once, check every run: tipped cup caught beside target cup with SAM 2.1 track">
+      <a class="card" href="v1_spin_table.html">
+        <img class="thumb" src="v1_spin_table_thumb.jpg" alt="Spinning table v1.0.0 check: cube knocked onto table, tracked with SAM 2.1, basket empty">
         <div class="body">
           <div class="top">
-            <h2>Teach once, check every run (blind test)</h2>
-            <span class="badge diff">NEW &middot; v1.0.0</span>
+            <h2>Cube knocked onto table</h2>
+            <span class="badge diff">FAIL &middot; v1.0.0</span>
           </div>
           <p class="desc">
-            Taught from 6 demos of <code>kantine/piling_glasses</code>, then tested blind on an ACT policy rollout.
-            The red cup tips over right next to the target cup &mdash; SAM 2.1 tracks its trajectory and flags
-            <code>NOT PLACED</code> with zero per-task rules.
+            The block is knocked off the turntable onto the table and never reaches the basket.
+            <code>rollout-diff check --objects</code> tracks its full fall with SAM 2.1, flags
+            <code>NOT PLACED</code> and <code>UNEXPECTED</code> on the table, and marks the basket <code>INCOMPLETE</code>.
           </p>
           <div class="tags">
-            <span class="tag t-miss">FAIL</span>
             <span class="tag t-extra">NOT PLACED</span>
+            <span class="tag t-miss">UNEXPECTED</span>
+            <span class="tag t-lost">INCOMPLETE</span>
             <span class="tag t-mid">SAM 2.1 TRACK</span>
           </div>
           <div class="open">Open interactive v1.0.0 report &rarr;</div>
         </div>
       </a>
 
-      <a class="card" href="batch_dashboard.html">
-        <img class="thumb" src="batch_thumb.jpg" alt="Batch checkpoint dashboard summarizing 5 evaluation runs">
+      <a class="card" href="v1_groceries_wrong_bin.html">
+        <img class="thumb" src="v1_groceries_thumb.jpg" alt="Dual-arm groceries sorting v1.0.0 check: both items placed into the wrong bins, tracked with SAM 2.1">
         <div class="body">
           <div class="top">
-            <h2>Batch checkpoint dashboard</h2>
-            <span class="badge diff">NEW &middot; BATCH</span>
+            <h2>Dual-arm groceries: wrong-bin swap</h2>
+            <span class="badge diff">FAIL &middot; v1.0.0</span>
           </div>
           <p class="desc">
-            Compare a whole folder or LeRobot checkpoint in one command (<code>rollout-diff batch</code>).
-            Filter by diffs or slowdowns, sort worst-first, inspect active-time shifts, and click any row
-            to open its full synced report.
+            Bimanual BotFails groceries sorting: two items are placed into each other&rsquo;s bins.
+            Both swapped objects are caught by appearance and tracked from pickup to wrong bin with SAM 2.1,
+            plus two-scale <code>WRONG LAYOUT</code> checks on both bins.
+          </p>
+          <div class="tags">
+            <span class="tag t-target">WRONG TARGET &times;2</span>
+            <span class="tag t-layout">WRONG LAYOUT</span>
+            <span class="tag t-mid">SAM 2.1 TRACK</span>
+          </div>
+          <div class="open">Open interactive v1.0.0 report &rarr;</div>
+        </div>
+      </a>
+
+      <a class="card" href="teach_check_glasses.html">
+        <img class="thumb" src="teach_check_thumb.jpg" alt="Unseen blind ACT piling glasses check: tipped cup caught beside target cup with SAM 2.1 track">
+        <div class="body">
+          <div class="top">
+            <h2>Blind ACT test: tipped cup beside target</h2>
+            <span class="badge diff">FAIL &middot; BLIND</span>
+          </div>
+          <p class="desc">
+            Taught from 6 demos of <code>kantine/piling_glasses</code> and tested strictly blind on an ACT rollout.
+            The red cup tips over right next to the target cup &mdash; SAM 2.1 tracks its trajectory and flags
+            <code>NOT PLACED</code> plus <code>SLOW STEP</code> with zero per-task rules.
+          </p>
+          <div class="tags">
+            <span class="tag t-extra">NOT PLACED</span>
+            <span class="tag t-miss">SLOW STEP</span>
+            <span class="tag t-mid">SAM 2.1 TRACK</span>
+          </div>
+          <div class="open">Open interactive v1.0.0 report &rarr;</div>
+        </div>
+      </a>
+
+      <a class="card" href="v1_spin_dropped.html">
+        <img class="thumb" src="v1_spin_dropped_thumb.jpg" alt="Spinning table v1.0.0 check: cube slides off table out of camera view at 9.6 s">
+        <div class="body">
+          <div class="top">
+            <h2>Object slides off table out of view</h2>
+            <span class="badge diff">FAIL &middot; v1.0.0</span>
+          </div>
+          <p class="desc">
+            The block leaves the turntable and slides off the top edge of the camera frame mid-episode.
+            SAM 2.1 follows it across the table, pinpoints <code>DROPPED</code> at 9.6 s where it disappears,
+            and flags the empty basket as <code>INCOMPLETE</code>.
+          </p>
+          <div class="tags">
+            <span class="tag t-miss">DROPPED</span>
+            <span class="tag t-lost">INCOMPLETE</span>
+            <span class="tag t-mid">SAM 2.1 TRACK</span>
+          </div>
+          <div class="open">Open interactive v1.0.0 report &rarr;</div>
+        </div>
+      </a>
+
+      <a class="card" href="v1_glasses_good_pass.html">
+        <img class="thumb" src="v1_glasses_pass_thumb.jpg" alt="Unseen blind piling glasses good run: clean PASS with zero false alarms">
+        <div class="body">
+          <div class="top">
+            <h2>Blind good run (zero false alarms)</h2>
+            <span class="badge pass">PASS &middot; 0 FAIL</span>
+          </div>
+          <p class="desc">
+            Unseen good rollout of <code>kantine/piling_glasses</code> with a different cup landing spot,
+            different arm motion, and different timing. Robot cut-out and leave-one-out calibration cleanly
+            <code>PASS</code> the run with zero false failure claims.
+          </p>
+          <div class="tags">
+            <span class="tag t-same">PASS</span>
+            <span class="tag t-same">0 FAILURES</span>
+            <span class="tag t-same">UNSEEN GOOD</span>
+          </div>
+          <div class="open">Open interactive v1.0.0 report &rarr;</div>
+        </div>
+      </a>
+
+      <a class="card" href="batch_dashboard.html">
+        <img class="thumb" src="batch_thumb.jpg" alt="Batch checkpoint dashboard summarizing all 5 v1.0.0 evaluation runs">
+        <div class="body">
+          <div class="top">
+            <h2>Batch evaluation dashboard</h2>
+            <span class="badge batch">BATCH &middot; v1.0.0</span>
+          </div>
+          <p class="desc">
+            Summarize a whole folder or LeRobot checkpoint in one command (<code>rollout-diff batch</code>).
+            Filter by PASS/FAIL, sort worst-first, inspect active-time shifts, and click any row to jump
+            directly into its synced v1.0.0 video report.
           </p>
           <div class="tags">
             <span class="tag t-miss">KPI OVERVIEW</span>
-            <span class="tag t-mid">WORST-FIRST</span>
+            <span class="tag t-layout">WORST-FIRST</span>
             <span class="tag t-same">PR MARKDOWN</span>
           </div>
           <div class="open">Open live batch dashboard &rarr;</div>
         </div>
       </a>
-
-      <a class="card" href="svla_so101_pickplace.html">
-        <img class="thumb" src="svla_so101_thumb.jpg" alt="LeRobot SO-101 pick-and-place episodes from Hugging Face Hub">
-        <div class="body">
-          <div class="top">
-            <h2>LeRobot SO-101 (Hugging Face Hub)</h2>
-            <span class="badge diff">1-CMD HUB</span>
-          </div>
-          <p class="desc">
-            Loaded straight from <code>lerobot/svla_so101_pickplace#0</code> vs <code>#22</code> with
-            selective download (no full dataset clone). Shows timing and spatial divergence in synced view.
-          </p>
-          <div class="tags">
-            <span class="tag t-mid">LEROBOT V3</span>
-            <span class="tag t-lost">MORE TIME</span>
-          </div>
-          <div class="open">Open interactive report &rarr;</div>
-        </div>
-      </a>
-
-      <a class="card" href="spin_cube_falls.html">
-        <img class="thumb" src="../world_spin_cube_falls.gif" alt="Spinning table: cube knocked off turntable onto table">
-        <div class="body">
-          <div class="top">
-            <h2>Cube knocked off turntable</h2>
-            <span class="badge diff">DIFF</span>
-          </div>
-          <p class="desc">
-            Run B knocks the block onto the table instead of placing it in the basket.
-            SAM 2.1 follows the falling block mid-run, flags the extra spot on the table,
-            and flags the missing outcome in the basket.
-          </p>
-          <div class="tags">
-            <span class="tag t-miss">MISSING OUTCOME</span>
-            <span class="tag t-extra">EXTRA CHANGE</span>
-            <span class="tag t-mid">MID-RUN DIFF</span>
-          </div>
-          <div class="open">Open interactive report &rarr;</div>
-        </div>
-      </a>
-
-      <a class="card" href="spin_cube_lost.html">
-        <img class="thumb" src="../world_spin_dropped.gif" alt="Spinning table: cube flies out of camera view">
-        <div class="body">
-          <div class="top">
-            <h2>Object flies out of view</h2>
-            <span class="badge diff">DIFF</span>
-          </div>
-          <p class="desc">
-            The block leaves the turntable and disappears out of frame mid-episode.
-            Reported with the exact second it leaves view plus the missing basket outcome.
-          </p>
-          <div class="tags">
-            <span class="tag t-lost">OBJECT LOST</span>
-            <span class="tag t-miss">MISSING OUTCOME</span>
-          </div>
-          <div class="open">Open interactive report &rarr;</div>
-        </div>
-      </a>
-
-      <a class="card" href="coffee_spill.html">
-        <img class="thumb" src="../world_coffee_spill.gif" alt="Pouring coffee: brown spill next to the glass">
-        <div class="body">
-          <div class="top">
-            <h2>Coffee spilled next to glass</h2>
-            <span class="badge diff">DIFF</span>
-          </div>
-          <p class="desc">
-            BotFails pouringCoffee: coffee spills across the table next to the moved pitcher.
-            The spill is isolated as an extra world change while the pitcher itself is matched.
-          </p>
-          <div class="tags">
-            <span class="tag t-extra">EXTRA CHANGE</span>
-            <span class="tag t-same">SAME OUTCOME</span>
-          </div>
-          <div class="open">Open interactive report &rarr;</div>
-        </div>
-      </a>
-
-      <a class="card" href="spin_good_pair.html">
-        <img class="thumb" src="../world_spin_good_pair.gif" alt="Two good runs with different arm motion and slight cube shift">
-        <div class="body">
-          <div class="top">
-            <h2>Two good runs (arm ignored)</h2>
-            <span class="badge pass">PASS &middot; NO WORLD DIFF</span>
-          </div>
-          <p class="desc">
-            Different arm trajectories and the cube lands slightly shifted inside the basket.
-            Robot cut-out + one-to-one world matching cleanly pass the run and ignore harmless arm variation.
-          </p>
-          <div class="tags">
-            <span class="tag t-same">PASS</span>
-            <span class="tag t-same">0 WORLD DIFFS</span>
-          </div>
-          <div class="open">Open interactive report &rarr;</div>
-        </div>
-      </a>
     </section>
 
     <footer>
-      Generated with <strong>rollout-diff</strong> (Apache-2.0) using DINOv2, Grounding DINO tiny, and SAM 2.1 small &middot;
+      Generated with <strong>rollout-diff v1.0.0</strong> (Apache-2.0) using DINOv2, Grounding DINO tiny, and SAM 2.1 small &middot;
       <a href="https://github.com/HassenFChouchene/diffvid">Source &amp; Docs</a>
     </footer>
   </main>

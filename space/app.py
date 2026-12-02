@@ -18,10 +18,11 @@ import cv2
 MAX_VIDEO_SECONDS = 30.0
 DEMO_RAW_BASE = "https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/demo"
 EXAMPLES = {
-    "Cube knocked off turntable (spinning table)": "spin_cube_falls.html",
-    "Cube lost from view (spinning table)": "spin_cube_lost.html",
-    "Coffee spilled beside glass (BotFails, Apache-2.0)": "coffee_spill.html",
-    "Two good runs — no difference (spinning table)": "spin_good_pair.html",
+    "Cube knocked onto table — NOT PLACED + UNEXPECTED (v1.0.0)": "v1_spin_table.html",
+    "Dual-arm groceries: wrong-bin swap — WRONG TARGET ×2 (BotFails, Apache-2.0)": "v1_groceries_wrong_bin.html",
+    "Blind ACT piling glasses: tipped cup — NOT PLACED (kantine/piling_glasses)": "teach_check_glasses.html",
+    "Cube slides off table out of view — DROPPED (v1.0.0)": "v1_spin_dropped.html",
+    "Blind good run — PASS, 0 failures (kantine/piling_glasses)": "v1_glasses_good_pass.html",
 }
 
 _DEMO_CACHE = Path(tempfile.gettempdir()) / "rollout_diff_space_demos"
