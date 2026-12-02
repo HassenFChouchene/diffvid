@@ -84,7 +84,8 @@ $ rollout-diff good.mp4 failed.mp4 --world-diff --out report.html
 Needs Python 3.10+ and a CUDA GPU. Models are downloaded on the first run (DINOv2 via `torch.hub`, Grounding DINO and SAM 2.1 via Hugging Face).
 
 ```bash
-pip install "rollout-diff[world]"
+# Install directly from GitHub (works immediately; PyPI release coming via CI)
+pip install "rollout-diff[world] @ git+https://github.com/HassenFChouchene/diffvid.git"
 # or from source: git clone https://github.com/HassenFChouchene/diffvid && cd diffvid && pip install -e ".[world]"
 
 # what changed in the world, plus timing
@@ -345,7 +346,7 @@ rollout_diff/          the package
 space/                 Gradio web app ready for Hugging Face Spaces (pre-computed examples + 30 s upload cap)
 examples/              rollout_diff_colab.ipynb (Open in Colab) and make_demo_gif.py
 tests/                 python -m pytest tests/  (fast CPU unit tests; no GPU or model download needed)
-experiments/           benchmark scripts (check_eval.py, teach_eval.py, world_bench.py)
+experiments/           benchmark scripts (check_eval.py, teach_eval.py, policy_compare.py, tray_eval.py)
 ```
 
 ## Data and licences
@@ -356,6 +357,8 @@ The animations and results use public datasets on the Hugging Face Hub:
 [lerobot/svla_so101_pickplace](https://huggingface.co/datasets/lerobot/svla_so101_pickplace),
 [villekuosmanen busybox evaluations](https://huggingface.co/villekuosmanen),
 [anuma/so101_tray_red](https://huggingface.co/datasets/anuma/so101_tray_red),
+[kantine/so100_kapla_tower6](https://huggingface.co/datasets/kantine/so100_kapla_tower6) &amp; [anomaly](https://huggingface.co/datasets/kantine/so100_kapla_tower6_anomaly),
+[kantine/piling_glasses](https://huggingface.co/datasets/kantine/piling_glasses) &amp; [eval_act_piling_glasses](https://huggingface.co/datasets/kantine/eval_act_piling_glasses),
 ViFailback, MolmoAct and so101 datasets for the unseen tests. Check each dataset's licence before reusing its videos.
 
 Models: DINOv2, Grounding DINO tiny, SAM 2.1 small, and LocoTrack-S, all Apache-2.0.
