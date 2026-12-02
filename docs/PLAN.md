@@ -486,7 +486,7 @@ Clearly weaker than on the first two datasets: many catches are not at the plant
 * Flagged successes: ok_03 and ok_19 slow steps, ok_15 ends 3.3 s earlier than the reference.
 * Only 3 public labelled failures: indicative, not proof.
 
-**Gallery:** `docs/spin_fail01.gif` (real failure), `docs/tray_run11.gif` (tray, +3 s reach), `docs/lego_ep22.gif` (hover, `--min 0.5`). `examples/make_demo_gif.py` gained `--width`, `--alike`, `--min` and a short caption.
+**Gallery:** `docs/spin_fail01.gif` (real failure), `docs/tray_run11.gif` (tray, +3 s reach), `docs/lego_ep22.gif` (hover, `--min 0.5`). `examples/make_demo_gif.py` gained `--width`, `--alike`, `--min` and a short caption. (These three GIFs were replaced by the v1.0.0 ones and removed; they are in the git history.)
 
 ### Update: object check (`--object`, `--target`), the start of v3
 

@@ -1,8 +1,8 @@
 """Make the README animation: run A and run B side by side, walked along the alignment.
 
-    python examples/make_demo_gif.py "data/bb/b1#7" "data/bb/b2#5" --cam top --fp residual --out docs/demo.gif
+    python examples/make_demo_gif.py "data/bb/b1#7" "data/bb/b2#5" --cam top --fp residual --out demo.gif
     python examples/make_demo_gif.py data/spin/mp4_clean/ok_00.mp4 data/spin/mp4_clean/fail_01.mp4 --world-diff \\
-        --out docs/world_spin_dropped.gif          # what changed in the world: boxes on A and B, plain words below
+        --out world_spin_dropped.gif # what changed in the world: boxes on A and B, plain words below
 """
 import argparse
 import re
@@ -29,7 +29,7 @@ ap.add_argument("--target", help="where the object should end (see rollout-diff 
 ap.add_argument("--world-diff", action="store_true",
                 help="draw what changed in the world instead of timing: missing / extra / wrong place / lost from view")
 ap.add_argument("--also", nargs="*", default=[], help="with --world-diff: more good runs to compare B with")
-ap.add_argument("--out", default="docs/demo.gif")
+ap.add_argument("--out", default="demo.gif")
 args = ap.parse_args()
 
 LABEL_B = {"OBJECT LOST": "lost from view", "MISSING OUTCOME": "missing", "EXTRA CHANGE": "extra",
