@@ -4,6 +4,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 from rollout_diff import objlog as O
 
@@ -195,6 +196,9 @@ def test_adaptive_eff_step_and_rotation_invariant_elong():
 
 
 def test_check_eval_discovers_blind_tasks():
+    root = Path(__file__).resolve().parents[1]
+    if not (root / "data/botfails/BotFails").is_dir():          # needs the downloaded benchmark videos (not in git)
+        pytest.skip("benchmark videos not downloaded: data/ is not part of the repository")
     exp_dir = str(Path(__file__).resolve().parents[1] / "experiments")
     if exp_dir not in sys.path:
         sys.path.insert(0, exp_dir)
