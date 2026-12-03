@@ -25,3 +25,5 @@ jobs:
           twine check dist/*
       - name: Publish via PyPI Trusted Publisher
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true   # a Release for a version already on PyPI is not an error
