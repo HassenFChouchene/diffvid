@@ -14,6 +14,7 @@ import numpy as np
 
 LOCOTRACK_REPO = "hamacojr/LocoTrack-pytorch-weights"
 LOCOTRACK_FILE = "locotrack_small.ckpt"
+LOCOTRACK_REVISION = "a8754d0edfd9e53713dcb31ee21734aac8b727cf"   # pinned: a later upload to that repo is never used
 
 
 @functools.lru_cache(maxsize=1)
@@ -28,8 +29,9 @@ def _locotrack_model():
             "Point tracking (--track) requires einops and huggingface-hub: pip install 'rollout-diff[track]'"
         ) from exc
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    ckpt = hf_hub_download(repo_id=LOCOTRACK_REPO, filename=LOCOTRACK_FILE, repo_type="dataset")
-    raw = torch.load(ckpt, map_location="cpu", weights_only=False)
+    ckpt = hf_hub_download(repo_id=LOCOTRACK_REPO, filename=LOCOTRACK_FILE, repo_type="dataset",
+                           revision=LOCOTRACK_REVISION)
+    raw = torch.load(ckpt, map_location="cpu", weights_only=True)    # tensors only: a changed file cannot run code
     sd = raw.get("state_dict", raw)
     sd = {k[6:] if k.startswith("model.") else k: v for k, v in sd.items()}
     model = LocoTrack(model_size="small").to(dev).eval()
