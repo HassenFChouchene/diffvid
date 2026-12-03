@@ -263,3 +263,37 @@ def test_two_scale_wrong_layout_tolerates_pile_order_but_catches_wrong_item():
     wrong_item = make_bin([(V1, 5, 5), (WRONG, 10, 10)])
     cl_bad = T.check(model, wrong_item)
     assert any(c["kind"] == "WRONG LAYOUT" for c in cl_bad)
+
+
+def test_local_flat_shadow_does_not_trigger_unexpected():
+    """A localized soft-shadow brightness shift on a blank flat tabletop should pass, while a real object still fails."""
+    rng5 = np.random.default_rng(19)
+    u = lambda: unit(rng5.normal(size=D))
+    DESK, SHADOW_VEC, BLUE_OBJ, ITEM = u(), u(), u(), u()
+    ones = np.ones((G, G), bool)
+
+    def mk(local_shadow=False, blue_obj=False):
+        S = np.tile(DESK, (G, G, 1)).astype(np.float32)
+        E = np.tile(DESK, (G, G, 1)).astype(np.float32)
+        # Task item starts mid-left and lands in bottom bin [22:28, 8:16]
+        S[12:15, 10:13] = ITEM
+        E[23:26, 10:13] = ITEM
+        img_s = np.full((64, 64, 3), (175, 178, 182), np.uint8)
+        img_s[44:58, 16:34] = (25, 25, 25)       # dark bin (gives global contrast > 5)
+        img_e = img_s.copy()
+        if local_shadow:
+            # Pure smooth brightness shift (+15 RGB, same chroma, zero edges) on far-right bare desk
+            E[8:14, 26:32] = SHADOW_VEC
+            img_e[16:28, 52:64] = (190, 193, 197)
+        if blue_obj:
+            # Real colored object in the exact same far-right spot
+            E[8:14, 26:32] = BLUE_OBJ
+            img_e[18:26, 54:62] = (35, 90, 210)
+        ch = (1.0 - (S * E).sum(-1)).astype(np.float32)
+        return dict(S=S, E=E, valid_s=ones, valid_e=ones, change=ch, reach=ones, start_img=img_s, end_img=img_e)
+
+    model = T.teach([mk() for _ in range(5)], log=None)
+    # 1) Localized soft shadow on blank desk -> suppressed cleanly (PASS)
+    assert T.check(model, mk(local_shadow=True)) == []
+    # 2) Real colored object at the exact same spot -> STILL triggers UNEXPECTED (FAIL)
+    assert any(c["kind"] == "UNEXPECTED" for c in T.check(model, mk(blue_obj=True)))

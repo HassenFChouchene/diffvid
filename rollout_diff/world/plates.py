@@ -17,18 +17,37 @@ def _sample_indices(n):
 
 
 def _still_mask(frames, idx):
-    """Per sampled frame: (H, W) bool True where pixels are locally still (prevents motion-blur ghosts)."""
-    n = len(frames)
+    """Per sampled frame: (H, W) bool True where pixels are locally still (prevents motion-blur ghosts).
+
+    Smooth illumination shifts (moving cast shadows, auto-exposure steps) vary slowly in space without
+    changing local high-pass structure or chromaticity, so they stay marked still instead of punching
+    jagged splice holes across bare surfaces.
+    """
+    n, h, w = frames.shape[:3]
+    sigma = max(4.0, 0.024 * min(h, w))
     out = []
     for k in idx:
+        if n <= 1:
+            out.append(np.ones((h, w), dtype=bool))
+            continue
         f = frames[k].astype(np.float32)
-        d = np.zeros(f.shape[:2], np.float32)
-        if k > 0:
-            d = np.maximum(d, np.abs(f - frames[k - 1].astype(np.float32)).mean(-1))
-        if k < n - 1:
-            d = np.maximum(d, np.abs(f - frames[k + 1].astype(np.float32)).mean(-1))
-        d = cv2.blur(d, (7, 7))
-        out.append(d < 7.5)
+        f_hp = f - cv2.GaussianBlur(f, (0, 0), sigmaX=sigma)
+        f_ab = cv2.cvtColor(frames[k], cv2.COLOR_RGB2LAB)[..., 1:].astype(np.float32)
+        d_raw = np.zeros((h, w), np.float32)
+        d_hp = np.zeros((h, w), np.float32)
+        d_ab = np.zeros((h, w), np.float32)
+        for nb in ([k - 1] if k > 0 else []) + ([k + 1] if k < n - 1 else []):
+            fn = frames[nb].astype(np.float32)
+            fn_hp = fn - cv2.GaussianBlur(fn, (0, 0), sigmaX=sigma)
+            fn_ab = cv2.cvtColor(frames[nb], cv2.COLOR_RGB2LAB)[..., 1:].astype(np.float32)
+            d_raw = np.maximum(d_raw, np.abs(f - fn).mean(-1))
+            d_hp = np.maximum(d_hp, np.abs(f_hp - fn_hp).mean(-1))
+            d_ab = np.maximum(d_ab, np.linalg.norm(f_ab - fn_ab, axis=-1))
+        d_raw = cv2.blur(d_raw, (7, 7))
+        d_hp = cv2.blur(d_hp, (7, 7))
+        d_ab = cv2.blur(d_ab, (7, 7))
+        moving = (d_raw >= 7.5) & ((d_hp >= 7.5) | (d_ab >= 7.5))
+        out.append(~moving)
     return np.stack(out)
 
 
@@ -234,15 +253,29 @@ def build_plates(frames, use_robot_mask=True, mask_model=None):
     e_pos = [i for i, k in enumerate(idx) if k >= half] or [len(idx) - 1]
 
     def _pick_first_clean(positions, from_end=False):
-        """Per pixel, pick the SINGLE earliest (start) or latest (end) still robot-free observation."""
+        """Per pixel, pick the SINGLE earliest (start) or latest (end) still robot-free observation,
+        matching local border exposure when filling holes from another timestamp so auto-exposure
+        or shadow shifts never leave sharp cutout seams on bare surfaces."""
         order = list(reversed(positions)) if from_end else list(positions)
         plate = np.zeros((h, w, 3), np.uint8)
         got = np.zeros((h, w), dtype=bool)
+        ring_k = np.ones((15, 15), np.uint8)
         for strict in (True, False):
             for p in order:
                 ok = (still[p] & ~rmasks[p] if strict else ~near[p]) & (~got)
                 if ok.any():
-                    plate[ok] = samp[p][ok]
+                    src = samp[p]
+                    if got.any():
+                        ring = (cv2.dilate(ok.astype(np.uint8), ring_k) > 0) & got & (~rmasks[p])
+                        ref = ring if int(ring.sum()) >= 30 else (got & (~rmasks[p]))
+                        if int(ref.sum()) >= 30:
+                            shift = np.clip(
+                                np.median(plate[ref].astype(np.float32) - src[ref].astype(np.float32), axis=0),
+                                -35.0, 35.0,
+                            )
+                            if float(np.max(np.abs(shift))) >= 1.5:
+                                src = np.clip(src.astype(np.float32) + shift, 0, 255).astype(np.uint8)
+                    plate[ok] = src[ok]
                     got[ok] = True
             if got.all():
                 break

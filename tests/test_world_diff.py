@@ -353,3 +353,57 @@ def test_fixed_cell_end_check_gate_and_detection():
     f1_v2[22:26, 22:26] = plate_up
     res_var = wd.match_with_refs([_mk(bg, f1_v1), _mk(bg, f1_v2), _mk(bg, f1_ok)], _mk(bg, f1_bad))
     assert not res_var["flagged"]
+
+
+def test_plate_stitching_matches_local_exposure_without_seam():
+    """Filling a robot-masked end hole from an earlier brighter frame must match surrounding exposure (no seam)."""
+    from rollout_diff.world.plates import build_plates
+
+    h, w = 80, 100
+    # 10 frames: frames 0..7 are bright desk (195); frames 8..9 drop in exposure (170) with a masked arm on the right
+    frames = np.full((10, h, w, 3), 195, np.uint8)
+    frames[8:] = 170
+    frames[8:, 20:50, 70:100] = 30  # dark arm entering right edge on last frames
+
+    def fake_mask(fr, idx, run_motion):
+        ms = np.zeros((len(idx), h, w), dtype=bool)
+        for i, k in enumerate(idx):
+            if k >= 8:
+                ms[i, 20:50, 70:100] = True
+        return ms
+
+    fake_mask.dilate_frac = 0.04
+    pl = build_plates(frames, use_robot_mask=True, mask_model=fake_mask)
+    ep = pl["end_plate"]
+    # Inside the stitched hole [25:45, 75:95] vs immediately outside [25:45, 50:65]: zero bright cutout seam!
+    inside = float(ep[25:45, 75:95].mean())
+    outside = float(ep[25:45, 50:65].mean())
+    assert abs(inside - outside) < 3.0, f"expected seamless stitch, got inside={inside:.1f} vs outside={outside:.1f}"
+
+
+def test_still_mask_ignores_smooth_shadow_but_flags_moving_object():
+    """Smooth moving cast shadows stay marked still (no fake splice seams), while moving objects are flagged."""
+    from rollout_diff.world.plates import _still_mask
+
+    h, w = 160, 200
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+
+    # Case 1: smooth drifting cast shadow (broad Gaussian darkening moving 20 px/frame, peak drop ~40, ΔRGB ~15/frame)
+    shadow_frames = []
+    for k in range(4):
+        cx = 120.0 + 18.0 * k
+        s = 40.0 * np.exp(-((xx - cx) ** 2 + (yy - 80.0) ** 2) / (2.0 * 35.0 ** 2))
+        img = np.clip(190.0 - s, 0, 255).astype(np.uint8)
+        shadow_frames.append(np.repeat(img[..., None], 3, axis=-1))
+    st_shadow = _still_mask(np.stack(shadow_frames), np.array([1, 2, 3]))
+    assert st_shadow.all(), f"smooth moving shadow punched non-still holes: still_frac={st_shadow.mean():.3f}"
+
+    # Case 2: real crisp dark object/arm moving across the desk -> still=False along moving region
+    obj_frames = []
+    for k in range(4):
+        img = np.full((h, w, 3), 190, np.uint8)
+        x0 = 40 + 12 * k
+        img[60:100, x0:x0 + 24] = 30
+        obj_frames.append(img)
+    st_obj = _still_mask(np.stack(obj_frames), np.array([1, 2]))
+    assert not st_obj[0, 75:85, 52:76].all(), "real moving dark object was not flagged as moving"

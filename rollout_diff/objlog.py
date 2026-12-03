@@ -438,10 +438,11 @@ def run_log(frames, s, arm_end=None, fps=10, tracker="sam2"):
                       interpolation=cv2.INTER_NEAREST) > 0
     arm = arm_end if arm_end is not None else np.zeros((h, w), bool)
     objs = []
-    # forward: things that left their start spot
+    # forward: things that left their start spot (ignore low-confidence tracker artifacts)
     fwd_scored = sorted(
-        ((sc, m) for sc, m in _cut(s["start_img"], cells, near, tracker=tracker) if differ[m].mean() >= NEW_SHARE),
-        key=lambda x: -(x[0] * differ[x[1]].mean() if tracker == "sam3" else differ[x[1]].mean()),
+        ((sc, m) for sc, m in _cut(s["start_img"], cells, near, tracker=tracker)
+         if float(sc) >= EXTRA_SCORE and differ[m].mean() >= NEW_SHARE),
+        key=lambda x: -(x[0] * differ[x[1]].mean()),
     )[:MAX_OBJ]
     if fwd_scored:
         fwd_scores, fwd = [sc for sc, _ in fwd_scored], [m for _, m in fwd_scored]
@@ -572,7 +573,7 @@ def teach_objects(logs, zones=None):
     has_zones = zones is not None and len(zones) > 0
     protos = []                                                    # dict(feat, end_feat, members={run: obj})
     for r, L in enumerate(logs):
-        objs = [o for o in L["objects"] if o["src"] == "fwd"]
+        objs = [o for o in L["objects"] if o["src"] == "fwd" and float(o.get("score", 1.0)) >= EXTRA_SCORE]
         if protos and objs:
             s_sim = np.zeros((len(objs), len(protos)), np.float32)
             c_sim = np.zeros((len(objs), len(protos)), np.float32)
@@ -716,7 +717,7 @@ def check_objects(taught, log, zones=None, zone_failed=None):
     z_fail = set(zone_failed or ())
     has_zones = zones is not None and len(zones) > 0
     t = lambda f: f"{f / fps:.1f} s"
-    objs = [o for o in log["objects"] if o["src"] == "fwd"]
+    objs = [o for o in log["objects"] if o["src"] == "fwd" and float(o.get("score", 1.0)) >= EXTRA_SCORE]
     match = {}
     if P and objs:
         s_sim = np.zeros((len(objs), len(P)), np.float32)
@@ -786,8 +787,11 @@ def check_objects(taught, log, zones=None, zone_failed=None):
             d = min(dist(end, x) for x in p["ends"].values()) if p["ends"] else 0.0
             where_ok = f"in region {z_id + 1}" if z_id is not None else "where good runs put it"
 
-        # STILL HELD: only flag if NOT already placed inside its passing target ROI or within target bar
-        if o["held"] and not p["held_ok"] and o.get("arm_cover", 1.0) >= HELD_COVER:
+        # STILL HELD: only flag if NOT already placed inside its passing target ROI or within target bar.
+        # If good runs also end with this object covered by the arm (e.g. wrist camera / arm attachment), skip it.
+        if o["held"] and o.get("arm_cover", 1.0) >= HELD_COVER:
+            if p["held_ok"]:
+                continue
             if not in_passing_roi and d > p["bar"]:
                 add("STILL HELD", o, o["end"], f"{name} is still in the gripper at the end",
                     "no good run ends holding it", o["f_move"])

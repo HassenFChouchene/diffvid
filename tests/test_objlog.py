@@ -361,3 +361,35 @@ def test_structured_rel_inside_zone_catches_swapped_utensils():
     cl_swap = O.check_objects(taught, log_swap, zones=zones, zone_failed=set())
     not_placed = [c for c in cl_swap if c["kind"] == "NOT PLACED" and c["type"] == "failure"]
     assert len(not_placed) == 2
+
+
+def test_low_score_and_arm_attached_masks_do_not_fire_not_placed():
+    """Low-confidence tracker blobs and robot-arm attachments (held_ok=True) must never fire NOT PLACED."""
+    zones = np.stack([_zone_mask(8, 22, 6, 14)])
+    f_duck = [1.0, 0.0, 0.0, 0.0]
+    f_cam = [0.0, 1.0, 0.0, 0.0]
+    f_junk = [0.0, 0.0, 1.0, 0.0]
+
+    logs = []
+    for _ in range(4):
+        o_duck = _make_obj([0.65, 0.30, 0.75, 0.40], [0.25, 0.35, 0.35, 0.45], f_duck, score=0.95)
+        # Wrist camera / arm attachment covered by arm at end in good runs too (held=True)
+        o_cam = _make_obj([0.48, 0.48, 0.56, 0.62], [0.48, 0.48, 0.56, 0.62], f_cam, moved=True, held=True, score=0.80)
+        # Low-confidence garbage mask (score=0.10) should be ignored by teach_objects
+        o_junk = _make_obj([0.55, 0.30, 0.78, 0.42], [0.50, 0.50, 0.60, 0.65], f_junk, moved=True, held=True, score=0.10)
+        logs.append(_make_log([o_duck, o_cam, o_junk]))
+    taught = O.teach_objects(logs, zones=zones)
+    # Garbage score=0.10 mask must NOT become a taught prototype
+    assert len(taught["objects"]) == 2
+
+    # Test run: duck placed cleanly, arm attachment slightly shifted (still held=True), plus low-score blob -> PASS!
+    o_duck_ok = _make_obj([0.65, 0.30, 0.75, 0.40], [0.25, 0.35, 0.35, 0.45], f_duck, score=0.95)
+    o_cam_shift = _make_obj([0.48, 0.48, 0.56, 0.62], [0.50, 0.52, 0.58, 0.66], f_cam, moved=True, held=True, score=0.80)
+    o_duck_junk = _make_obj([0.60, 0.30, 0.76, 0.42], [0.48, 0.47, 0.58, 0.63], f_duck, moved=True, held=True, score=0.10)
+    cl_ok = O.check_objects(taught, _make_log([o_duck_ok, o_cam_shift, o_duck_junk]), zones=zones, zone_failed=set())
+    assert [c for c in cl_ok if c["type"] == "failure"] == []
+
+    # High-confidence missed duck sitting outside the bin -> STILL catches NOT PLACED!
+    o_duck_miss = _make_obj([0.65, 0.30, 0.75, 0.40], [0.60, 0.70, 0.70, 0.80], f_duck, score=0.94)
+    cl_miss = O.check_objects(taught, _make_log([o_duck_miss, o_cam_shift]), zones=zones, zone_failed=set())
+    assert [c["kind"] for c in cl_miss if c["type"] == "failure"] == ["NOT PLACED"]

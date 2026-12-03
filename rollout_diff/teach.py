@@ -543,6 +543,30 @@ def _learn_self_bg(states, zones, changed):
     )
 
 
+def _local_flat_bg(model, s, rc=None):
+    """Per-cell mask of flat bare-background cells confirmed against THIS run's own distant static anchors
+    in chroma & texture (allowing localized soft-shadow brightness shifts without absorbing real objects)."""
+    if not SELF_BG or "self_bg_anc" not in model or s.get("end_img") is None:
+        return None
+    if float(np.std(s["end_img"])) < 5.0:
+        return None
+    rM = _patch_mat(s["end_img"])
+    if rc is None:
+        rc = _changed(s)
+    rF = (rM * _W_MAT).reshape(G * G, 5)
+    anc = model["self_bg_anc"].astype(np.int32)
+    ok_a = (~rc & s["valid_e"]).ravel()
+    med_m = np.full(G * G, 1e6, np.float32)
+    for p in range(G * G):
+        valid_a = anc[p][ok_a[anc[p]]][:SELF_BG_K]
+        if len(valid_a) >= 3:
+            med_m[p] = float(np.median(np.linalg.norm(rF[p] - rF[valid_a], axis=-1)))
+    med_m = med_m.reshape(G, G)
+    p90_mat = model["self_bg_mat"].astype(np.float32)
+    flat_ok = model["self_bg_flat"].astype(bool) & (rM[..., 3] < SELF_BG_FLAT) & (rM[..., 4] < SELF_BG_FLAT)
+    return (p90_mat <= SELF_BG_MAT) & flat_ok & (med_m <= np.maximum(SELF_BG_MAT, p90_mat + 6.0)) & s["valid_e"]
+
+
 def _apply_self_bg(model, s):
     """When a run has a genuine cross-session lighting shift on static background pixels, replace DINOv2 end features
     ONLY on flat background-like cells confirmed to match this run's own distant static background anchors."""
@@ -662,8 +686,13 @@ def check(model, s, small_parts=False):
             e += f", depth {float(dd[comp].max()):.2f} vs at most {float(model['depth_thr'][comp].min()):.2f}"
         return e + f" in {n_good} good runs (leave-one-out)"
     ones = np.ones((G, G), np.float32)
-    found = [(c, ratio, ratio0, ones, s["valid_s"], s["end_img"], ev(c))
-             for c in _components((ratio > 1.0) & s["valid_e"] & ~near_zone & ws)]
+    local_flat_bg = _local_flat_bg(model, s, rc=changed)
+    found = []
+    for c in _components((ratio > 1.0) & s["valid_e"] & ~near_zone & ws):
+        # Suppress purely flat featureless shadow gradients whose cells all match this frame's own bare background
+        if local_flat_bg is not None and bool(local_flat_bg[c].all()):
+            continue
+        found.append((c, ratio, ratio0, ones, s["valid_s"], s["end_img"], ev(c)))
     taken = np.zeros((G, G), bool)
     for c, *_ in found:
         taken |= cv2.dilate(c.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0

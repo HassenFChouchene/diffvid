@@ -61,11 +61,23 @@ def _sharp_plates(frames, rob=None, mask_model=None, kf_masks=None):
             order = list(range(len(positions) - 1, -1, -1)) if latest else list(range(len(positions)))
             plate = frames[idx_sub[-1] if latest else idx_sub[0]].copy()
             valid = np.zeros((h, w), dtype=bool)
+            ring_k = np.ones((15, 15), np.uint8)
             for ok_arr in ((~ms) & st, ~ms):
                 for k in order:
                     take = ok_arr[k] & (~valid)
                     if take.any():
-                        plate[take] = frames[idx_sub[k]][take]
+                        src = frames[idx_sub[k]]
+                        if valid.any():
+                            ring = (cv2.dilate(take.astype(np.uint8), ring_k) > 0) & valid & (~ms[k])
+                            ref = ring if int(ring.sum()) >= 30 else (valid & (~ms[k]))
+                            if int(ref.sum()) >= 30:
+                                shift = np.clip(
+                                    np.median(plate[ref].astype(np.float32) - src[ref].astype(np.float32), axis=0),
+                                    -35.0, 35.0,
+                                )
+                                if float(np.max(np.abs(shift))) >= 1.5:
+                                    src = np.clip(src.astype(np.float32) + shift, 0, 255).astype(np.uint8)
+                        plate[take] = src[take]
                         valid[take] = True
             return plate, valid
 
@@ -96,12 +108,24 @@ def _sharp_plates(frames, rob=None, mask_model=None, kf_masks=None):
         order = list(range(len(idx) - 1, -1, -1)) if latest else list(range(len(idx)))
         plate = frames[idx[-1] if latest else idx[0]].copy()
         valid = np.zeros((h, w), dtype=bool)
+        ring_k = np.ones((15, 15), np.uint8)
         # Pass 1: robot-free AND still; Pass 2: robot-free fallback
         for ok_arr in ((~ms) & st, ~ms):
             for k in order:
                 take = ok_arr[k] & (~valid)
                 if take.any():
-                    plate[take] = frames[idx[k]][take]
+                    src = frames[idx[k]]
+                    if valid.any():
+                        ring = (cv2.dilate(take.astype(np.uint8), ring_k) > 0) & valid & (~ms[k])
+                        ref = ring if int(ring.sum()) >= 30 else (valid & (~ms[k]))
+                        if int(ref.sum()) >= 30:
+                            shift = np.clip(
+                                np.median(plate[ref].astype(np.float32) - src[ref].astype(np.float32), axis=0),
+                                -35.0, 35.0,
+                            )
+                            if float(np.max(np.abs(shift))) >= 1.5:
+                                src = np.clip(src.astype(np.float32) + shift, 0, 255).astype(np.uint8)
+                    plate[take] = src[take]
                     valid[take] = True
         return plate, valid
 
