@@ -8,8 +8,7 @@ Compare robot runs on video and see what went differently.
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab)
 [![Tests](https://github.com/HassenFChouchene/diffvid/actions/workflows/ci.yml/badge.svg)](https://github.com/HassenFChouchene/diffvid/actions/workflows/ci.yml)
 
-[Example reports](https://hassenfchouchene.github.io/diffvid/demo/) ·
-[Try it in Colab](https://colab.research.google.com/github/HassenFChouchene/diffvid/blob/main/examples/rollout_diff_colab.ipynb)
+[Example reports](https://hassenfchouchene.github.io/diffvid/demo/)
 
 <img src="https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_hero_spin_table.gif" width="680" alt="Top: taught good demo. Bottom-left: unseen good run (PASS). Bottom-right: failed run where the cube is knocked onto the table and the basket stays empty (FAIL).">
 
