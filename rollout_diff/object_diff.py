@@ -42,6 +42,58 @@ def _upsample_rob(rob, h, w, thr=0.16, dil_frac=0.048):
     return out
 
 
+def _inpaint_invalid(plate, valid):
+    """Smoothly fill never-uncovered robot pixels (`~valid`) so raw un-erased arm edges do not poison DINOv2 patches."""
+    if valid.all() or not valid.any():
+        return plate
+    inv = cv2.dilate((~valid).astype(np.uint8), np.ones((5, 5), np.uint8))
+    return cv2.inpaint(plate, inv, 7, cv2.INPAINT_TELEA)
+
+
+def _attach_arm_cables(frames, idx_sub, ms, latest=True):
+    """Extend each keyframe robot mask `ms[i]` to thin moving robot cables/wires physically attached to the arm.
+
+    Only thin filaments (vanishing under a 7x7 morphological opening, differing from the static background or
+    opposite end of the clip, and 8-connected to `ms[i]`) are added — solid 2D task objects are never masked.
+    """
+    n_f, h, w = frames.shape[:3]
+    if n_f < 4 or not ms.any():
+        return ms
+    step = max(1, n_f // 20)
+    bg_med = np.median(frames[::step].astype(np.float32), axis=0)
+    bg_opp = frames[0 if latest else -1].astype(np.float32)
+    k_open = max(5, int(round(min(h, w) * 0.024)) | 1)
+    kern_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_open, k_open))
+    k_bridge = np.ones((3, 3), np.uint8)
+    k_touch = np.ones((11, 11), np.uint8)
+    k_dil = np.ones((5, 5), np.uint8)
+    out = ms.copy()
+    for i, fidx in enumerate(idx_sub):
+        if not ms[i].any():
+            continue
+        fr = frames[int(fidx)].astype(np.float32)
+        d1 = fr - bg_med
+        d1 -= np.median(d1, axis=(0, 1), keepdims=True)
+        d2 = fr - bg_opp
+        d2 -= np.median(d2, axis=(0, 1), keepdims=True)
+        fg = np.maximum(np.abs(d1).mean(-1), np.abs(d2).mean(-1)) >= 18.0
+        solid = cv2.morphologyEx(fg.astype(np.uint8), cv2.MORPH_OPEN, kern_open) > 0
+        thin = fg & (~solid) & (~ms[i])
+        if not thin.any():
+            continue
+        thin_b = cv2.dilate(thin.astype(np.uint8), k_bridge) > 0
+        arm_touch = cv2.dilate(ms[i].astype(np.uint8), k_touch) > 0
+        nc, lab = cv2.connectedComponents(thin_b.astype(np.uint8), connectivity=8)
+        cable = np.zeros((h, w), dtype=bool)
+        for ci in range(1, nc):
+            comp = (lab == ci)
+            if (comp & arm_touch).any():
+                cable |= (comp & thin)
+        if cable.any():
+            out[i] |= (cv2.dilate(cable.astype(np.uint8), k_dil) > 0)
+    return out
+
+
 def _sharp_plates(frames, rob=None, mask_model=None, kf_masks=None):
     """Build crisp K=1 robot-free start_plate (earliest still uncovered pixel) and end_plate (latest
     still uncovered pixel), reusing pixel-sharp SAM 2.1 keyframe masks (`kf_masks`) when available,
@@ -57,6 +109,7 @@ def _sharp_plates(frames, rob=None, mask_model=None, kf_masks=None):
         def _pick_kf(positions, latest=False):
             idx_sub = np.array([int(kf_idx[p]) for p in positions], dtype=int)
             ms = np.stack([cv2.dilate(kf_raw[p].astype(np.uint8), kern) > 0 for p in positions])
+            ms = _attach_arm_cables(frames, idx_sub, ms, latest=latest)
             st = _still_mask(frames, idx_sub)
             order = list(range(len(positions) - 1, -1, -1)) if latest else list(range(len(positions)))
             plate = frames[idx_sub[-1] if latest else idx_sub[0]].copy()
@@ -79,6 +132,7 @@ def _sharp_plates(frames, rob=None, mask_model=None, kf_masks=None):
                                     src = np.clip(src.astype(np.float32) + shift, 0, 255).astype(np.uint8)
                         plate[take] = src[take]
                         valid[take] = True
+            plate = _inpaint_invalid(plate, valid)
             return plate, valid
 
         sp, vs = _pick_kf(s_pos, latest=False)
@@ -104,6 +158,7 @@ def _sharp_plates(frames, rob=None, mask_model=None, kf_masks=None):
 
     def _pick(idx, latest=False):
         ms = _upsample_rob(rob[idx], h, w)
+        ms = _attach_arm_cables(frames, idx, ms, latest=latest)
         st = _still_mask(frames, idx)
         order = list(range(len(idx) - 1, -1, -1)) if latest else list(range(len(idx)))
         plate = frames[idx[-1] if latest else idx[0]].copy()
@@ -127,6 +182,7 @@ def _sharp_plates(frames, rob=None, mask_model=None, kf_masks=None):
                                 src = np.clip(src.astype(np.float32) + shift, 0, 255).astype(np.uint8)
                     plate[take] = src[take]
                     valid[take] = True
+        plate = _inpaint_invalid(plate, valid)
         return plate, valid
 
     sp, vs = _pick(idx_s, latest=False)

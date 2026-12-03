@@ -407,3 +407,36 @@ def test_still_mask_ignores_smooth_shadow_but_flags_moving_object():
         obj_frames.append(img)
     st_obj = _still_mask(np.stack(obj_frames), np.array([1, 2]))
     assert not st_obj[0, 75:85, 52:76].all(), "real moving dark object was not flagged as moving"
+
+
+def test_sharp_plates_traces_arm_attached_cable_and_inpaints_parked_arm():
+    """_sharp_plates erases thin dangling cables attached to the arm, smoothly inpaints never-uncovered
+    parked arm pixels, and keeps solid task objects sitting on the table untouched."""
+    from rollout_diff.object_diff import _sharp_plates
+
+    h, w = 160, 200
+    frames = np.full((10, h, w, 3), 195, np.uint8)
+    kf_idx = np.array([0, 2, 7, 8, 9], dtype=int)
+    kf_raw = np.zeros((len(kf_idx), h, w), dtype=bool)
+
+    # Permanent parked black robot base on right edge [40:80, 165:200] (never uncovered in end frames)
+    frames[:, 40:80, 165:200] = 20
+    kf_raw[:, 40:80, 165:200] = True
+
+    # Solid 16x16 red task cube placed on table on final frames [110:126, 70:86]
+    frames[7:, 110:126, 70:86] = (210, 35, 35)
+
+    # On final frame (9), robot arm moves over top [20:42, 60:165] with a 2px black dangling cable below it
+    frames[9, 20:42, 60:165] = 35
+    kf_raw[4, 20:42, 60:165] = True
+    frames[9, 42:65, 95:97] = 15   # 2px thin dangling cable physically plugged into the arm at y=42
+
+    pl = _sharp_plates(frames, kf_masks=(kf_idx, kf_raw))
+    ep = pl["end_plate"]
+    # 1) Thin dangling cable at [48:62, 95:97] was traced & erased -> matches 195 wall!
+    assert float(ep[48:62, 95:97].mean()) > 175.0, f"dangling arm cable leaked: mean={ep[48:62, 95:97].mean():.1f}"
+    # 2) Parked black arm base [45:75, 170:195] was Telea-inpainted -> no raw black 20px robot silhouette!
+    assert float(ep[45:75, 170:195].mean()) > 150.0, f"parked arm base not inpainted: mean={ep[45:75, 170:195].mean():.1f}"
+    # 3) Solid red cube on table [112:124, 72:84] stayed 100% intact!
+    cube_rgb = ep[112:124, 72:84].mean(axis=(0, 1))
+    assert cube_rgb[0] > 180 and cube_rgb[1] < 60, f"solid task cube was damaged: rgb={cube_rgb}"

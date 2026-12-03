@@ -55,7 +55,8 @@ DEPTH = False        # (off: flagged 16/22 good runs) Depth Anything V2 Small (A
 DEPTH_MULT = 1.1     # depth bar = worst held-out good run x 1.1 (the convention calibrate uses for timing)
 LAYOUT_STRONG = 1.35 # strong 4x4 spatial rearrangement ratio that triggers WRONG LAYOUT on its own
 CONTENT_STRONG = 1.25 # strong order-invariant (k=1) content shift ratio that triggers WRONG LAYOUT on its own
-LAYOUT_FLOOR = 0.005 # minimum cosine bar for layout/content ratios (absorbs float16 rounding on identical runs)
+LAYOUT_FLOOR = 0.035 # minimum 4x4 cosine bar (prevents 97%+ identical rigid placements firing WRONG LAYOUT)
+CONTENT_FLOOR = 0.020 # minimum 1x1 cosine bar (prevents 98%+ identical content firing WRONG LAYOUT)
 ZONE_VIS_MIN = 0.65  # minimum unoccluded share of a region required before flagging INCOMPLETE
 SELF_BG = True       # within-frame self-background check under cross-session lighting shifts (off when lighting matches)
 SELF_BG_K = 8        # distant static background anchors used per cell
@@ -455,9 +456,10 @@ def teach(states, runs=(), task="", log=print):
         depth = dict(D_bank=np.stack(DE).astype(np.float32),
                      depth_thr=np.maximum(cv2.dilate(dl.max(0), k3) * DEPTH_MULT, 1e-3).astype(np.float32))
 
-    # WRONG ZONE bar: no good-run object may look more like another zone than the other good runs allow.
+    # WRONG ZONE bar: no good-run object may look more like another zone than the other good runs allow,
+    # and a claim can only fire when the item actually looks closer to another zone than its own (margin >= WRONG_MARGIN).
     loo_m = [_margin(v, z, obj_desc[obj_run != r], obj_zone[obj_run != r])[0] for z, v, r in objs]
-    wrong_thr = (max(loo_m) + WRONG_MARGIN) if len(zones) > 1 and loo_m else None
+    wrong_thr = max(max(loo_m) + WRONG_MARGIN, WRONG_MARGIN) if len(zones) > 1 and loo_m else None
 
     meta = dict(version=1, task=task, runs=[str(x) for x in runs], n_runs=n, grid=G,
                 zones=[dict(id=z + 1, box=_box(zm), where=where(_box(zm)), fills=fills[z],
@@ -666,18 +668,23 @@ def check(model, s, small_parts=False):
 
     # End state vs good runs' end states; and, at the same spots, this run's START vs good runs' end states:
     # occupied at the start AND at the end = the things there were never put away.
-    raw = np.where(s["valid_e"], 1.0 - window_max_sim(s["E"], E_bank, model["Ve_bank"]), 0.0)
-    raw0 = np.where(s["valid_s"], 1.0 - window_max_sim(s["S"], E_bank, model["Ve_bank"]), 0.0)
-    d = np.where(s["valid_e"], _box3_smooth(raw, s["valid_e"])[0], 0.0)
-    d0 = np.where(s["valid_s"], _box3_smooth(raw0, s["valid_s"])[0], 0.0)
+    # Only compare cells actually observed unoccluded in at least half of the taught good runs (never flag
+    # cells permanently occluded by a parked robot arm in the teach bank as "differing from all good runs").
+    bank_seen = model["Ve_bank"].astype(np.float32).mean(0) >= 0.5
+    ve_cmp = s["valid_e"] & bank_seen
+    vs_cmp = s["valid_s"] & bank_seen
+    raw = np.where(ve_cmp, 1.0 - window_max_sim(s["E"], E_bank, model["Ve_bank"]), 0.0)
+    raw0 = np.where(vs_cmp, 1.0 - window_max_sim(s["S"], E_bank, model["Ve_bank"]), 0.0)
+    d = np.where(ve_cmp, _box3_smooth(raw, ve_cmp)[0], 0.0)
+    d0 = np.where(vs_cmp, _box3_smooth(raw0, vs_cmp)[0], 0.0)
     # Second channel: depth, with its own leave-one-out bar. A spot is judged by the stronger channel relative to its
     # bar: 1.0 = as far as the worst held-out good run went, in look or in depth.
     use_depth = DEPTH and "depth_thr" in model and "D_e" in s
     ratio, ratio0 = d / model["left_thr"], d0 / model["left_thr"]
     if use_depth:
         Db, Vb = list(model["D_bank"]), list(model["Ve_bank"])
-        dd = np.where(s["valid_e"], _box3_smooth(window_min_absdiff(s["D_e"], Db, Vb), s["valid_e"])[0], 0.0)
-        dd0 = np.where(s["valid_s"], _box3_smooth(window_min_absdiff(s["D_s"], Db, Vb), s["valid_s"])[0], 0.0)
+        dd = np.where(ve_cmp, _box3_smooth(window_min_absdiff(s["D_e"], Db, Vb), ve_cmp)[0], 0.0)
+        dd0 = np.where(vs_cmp, _box3_smooth(window_min_absdiff(s["D_s"], Db, Vb), vs_cmp)[0], 0.0)
         ratio, ratio0 = np.maximum(ratio, dd / model["depth_thr"]), np.maximum(ratio0, dd0 / model["depth_thr"])
 
     def ev(comp):
@@ -688,11 +695,11 @@ def check(model, s, small_parts=False):
     ones = np.ones((G, G), np.float32)
     local_flat_bg = _local_flat_bg(model, s, rc=changed)
     found = []
-    for c in _components((ratio > 1.0) & s["valid_e"] & ~near_zone & ws):
+    for c in _components((ratio > 1.0) & ve_cmp & ~near_zone & ws):
         # Suppress purely flat featureless shadow gradients whose cells all match this frame's own bare background
         if local_flat_bg is not None and bool(local_flat_bg[c].all()):
             continue
-        found.append((c, ratio, ratio0, ones, s["valid_s"], s["end_img"], ev(c)))
+        found.append((c, ratio, ratio0, ones, vs_cmp, s["end_img"], ev(c)))
     taken = np.zeros((G, G), bool)
     for c, *_ in found:
         taken |= cv2.dilate(c.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
@@ -700,17 +707,19 @@ def check(model, s, small_parts=False):
         g2 = s["E_fine"].shape[0]
         up = lambda m: cv2.resize(m.astype(np.uint8), (g2, g2), interpolation=cv2.INTER_NEAREST) > 0
         Ebf, Vbf, wf = model["E_fine_bank"].astype(np.float32), model["Ve_fine_bank"], WIN * g2 // G
-        rawf = np.where(s["valid_e_fine"], 1.0 - window_max_sim(s["E_fine"], Ebf, Vbf, win=wf), 0.0)
-        raw0f = np.where(s["valid_s_fine"], 1.0 - window_max_sim(s["S_fine"], Ebf, Vbf, win=wf), 0.0)
-        found += [(c, rawf, raw0f, model["left_thr_fine"], s["valid_s_fine"], s["end_img_fine"],
+        vef_cmp = s["valid_e_fine"] & (Vbf.astype(np.float32).mean(0) >= 0.5)
+        vsf_cmp = s["valid_s_fine"] & (Vbf.astype(np.float32).mean(0) >= 0.5)
+        rawf = np.where(vef_cmp, 1.0 - window_max_sim(s["E_fine"], Ebf, Vbf, win=wf), 0.0)
+        raw0f = np.where(vsf_cmp, 1.0 - window_max_sim(s["S_fine"], Ebf, Vbf, win=wf), 0.0)
+        found += [(c, rawf, raw0f, model["left_thr_fine"], vsf_cmp, s["end_img_fine"],
                    f"look {float(rawf[c].max()):.2f} vs at most {float(model['left_thr_fine'][c].min()):.2f} in {n_good} "
                    f"good runs (leave-one-out, full-resolution grid)") for c in _components(
-            (rawf > model["left_thr_fine"]) & s["valid_e_fine"] & up(~near_zone) & ~up(taken) & up(ws), min_cells=SMALL_CELLS)]
+            (rawf > model["left_thr_fine"]) & vef_cmp & up(~near_zone) & ~up(taken) & up(ws), min_cells=SMALL_CELLS)]
     elif small_parts and "left_thr_raw" in model:   # older files: coarse unsmoothed map, its own learnt bar
-        found += [(c, raw, raw0, model["left_thr_raw"], s["valid_s"], s["end_img"],
+        found += [(c, raw, raw0, model["left_thr_raw"], vs_cmp, s["end_img"],
                    f"look {float(raw[c].max()):.2f} vs at most {float(model['left_thr_raw'][c].min()):.2f} in {n_good} "
                    f"good runs (leave-one-out)") for c in _components(
-            (raw > model["left_thr_raw"]) & s["valid_e"] & ~near_zone & ~taken & ws, min_cells=SMALL_CELLS)]
+            (raw > model["left_thr_raw"]) & ve_cmp & ~near_zone & ~taken & ws, min_cells=SMALL_CELLS)]
     for comp, dm, dm0, bar, vs, img, evid in found:
         box, peak = _box(comp), float(dm[comp].max())
         seen0 = comp & vs
@@ -725,14 +734,15 @@ def check(model, s, small_parts=False):
                            since="start" if from_start else "end", evidence=evid))
     claims.sort(key=lambda c: c["kind"] != "UNEXPECTED")        # outside-region claims first, then task regions
     if meta.get("wrong_thr") is not None:
+        w_thr = max(float(meta["wrong_thr"]), WRONG_MARGIN)
         for z, comp, v in _objects(s, zones):
             m, other = _margin(v, z, obj_desc, obj_zone)
-            if m > meta["wrong_thr"]:
+            if m > w_thr:
                 info, box = meta["zones"][z], _box(comp)
                 claims.append(dict(kind="WRONG TARGET", box=box, score=round(m, 3),
                                    text=f"{colour(s['end_img'], box)} item in region {info['id']} ({info['where']}); "
                                         f"it looks like what good runs leave in region {other + 1} ({meta['zones'][other]['where']})",
-                                   evidence=f"look-alike margin {m:+.2f} vs at most {meta['wrong_thr'] - WRONG_MARGIN:+.2f} "
+                                   evidence=f"look-alike margin {m:+.2f} vs at most {w_thr - WRONG_MARGIN:+.2f} "
                                             f"for any good-run item (leave-one-out over {meta['n_objects']} items)"))
     if VANISH and meta.get("vanish_bar") is not None:    # left its place, arrived nowhere (worse than any good run)
         for comp, best in departures_and_matches(s, d, d0, model["left_thr"], ~near_zone & ws, np.ones((G, G), bool)):
@@ -754,7 +764,7 @@ def check(model, s, small_parts=False):
             r4 = dist / bar
             if L1 is not None and c_bars is not None and z < len(c_bars):
                 dist1 = 1.0 - float(np.max(L1[:, z] @ zone_layout(s["E"], s["valid_e"], zones[z], k=1)))
-                bar1 = max(float(c_bars[z]), LAYOUT_FLOOR)
+                bar1 = max(float(c_bars[z]), CONTENT_FLOOR)
                 r1 = dist1 / bar1
                 fired = (r4 > LAYOUT_STRONG) or (r4 > 1.0 and r1 > 1.0) or (r1 > CONTENT_STRONG)
                 score = round(max(r4, r1), 3)

@@ -297,3 +297,62 @@ def test_local_flat_shadow_does_not_trigger_unexpected():
     assert T.check(model, mk(local_shadow=True)) == []
     # 2) Real colored object at the exact same spot -> STILL triggers UNEXPECTED (FAIL)
     assert any(c["kind"] == "UNEXPECTED" for c in T.check(model, mk(blue_obj=True)))
+
+
+def test_unexpected_skips_arm_occluded_bank_cells():
+    """Cells permanently occluded by a parked robot arm in the teach bank (Ve_bank < 50% valid)
+    must never fire UNEXPECTED when uncovered in a check run."""
+    rng6 = np.random.default_rng(23)
+    u = lambda: unit(rng6.normal(size=D))
+    DESK, ITEM, ARM_PATCH = u(), u(), u()
+    img = np.full((64, 64, 3), 185, np.uint8)
+
+    def mk(arm_occluded=True, show_arm_patch=False):
+        S = np.tile(DESK, (G, G, 1)).astype(np.float32)
+        E = np.tile(DESK, (G, G, 1)).astype(np.float32)
+        S[10:14, 10:14] = ITEM
+        E[22:26, 10:14] = ITEM
+        ve = np.ones((G, G), bool)
+        if arm_occluded:
+            ve[8:14, 22:28] = False  # robot arm parks here in all teach demos
+        if show_arm_patch:
+            E[8:14, 22:28] = ARM_PATCH
+        ch = (1.0 - (S * E).sum(-1)).astype(np.float32)
+        return dict(S=S, E=E, valid_s=np.ones((G, G), bool), valid_e=ve,
+                    change=ch, reach=np.ones((G, G), bool), start_img=img, end_img=img)
+
+    model = T.teach([mk(arm_occluded=True) for _ in range(5)], log=None)
+    # Check run uncovers that parked-arm spot -> must NOT fire UNEXPECTED
+    cl = T.check(model, mk(arm_occluded=False, show_arm_patch=True))
+    assert not any(c["kind"] == "UNEXPECTED" for c in cl)
+
+
+def test_wrong_target_never_fires_on_negative_margin_and_layout_floor_tolerates_tight_jitter():
+    """WRONG TARGET requires positive look-alike margin (sim_other > sim_own), and near-identical
+    rigid placements (layout < LAYOUT_FLOOR, content < CONTENT_FLOOR) must not fire WRONG LAYOUT."""
+    rng7 = np.random.default_rng(31)
+    u = lambda: unit(rng7.normal(size=D))
+    DESK, OBJ_A, OBJ_B, NOISE = u(), u(), u(), u()
+    ones = np.ones((G, G), bool)
+    img = np.full((64, 64, 3), 180, np.uint8)
+
+    def mk(va, vb, jitter=0.0):
+        S = np.tile(DESK, (G, G, 1)).astype(np.float32)
+        E = np.tile(DESK, (G, G, 1)).astype(np.float32)
+        E[4:10, 4:10] = unit(va + jitter * rng7.normal(size=D)) if jitter else va
+        E[4:10, 20:26] = unit(vb + jitter * rng7.normal(size=D)) if jitter else vb
+        ch = (1.0 - (S * E).sum(-1)).astype(np.float32)
+        return dict(S=S, E=E, valid_s=ones, valid_e=ones, change=ch, start_img=img, end_img=img)
+
+    model = T.teach([mk(OBJ_A, OBJ_B, jitter=0.02) for _ in range(5)], log=None)
+    assert model["meta"]["wrong_thr"] is not None and model["meta"]["wrong_thr"] >= T.WRONG_MARGIN
+
+    # Mild perturbation of OBJ_A (~0.10 cosine away from OBJ_A, still orthogonal to OBJ_B -> negative margin!)
+    slightly_noisy_a = unit(OBJ_A + 0.14 * NOISE)
+    cl_ok = T.check(model, mk(slightly_noisy_a, OBJ_B))
+    assert not any(c["kind"] == "WRONG TARGET" for c in cl_ok)
+    assert not any(c["kind"] == "WRONG LAYOUT" for c in cl_ok)
+
+    # Actual swap (OBJ_B placed in region 1, OBJ_A in region 2 -> positive margin!) -> WRONG TARGET fires!
+    cl_swap = T.check(model, mk(OBJ_B, OBJ_A))
+    assert any(c["kind"] == "WRONG TARGET" for c in cl_swap)
