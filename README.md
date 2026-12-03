@@ -11,9 +11,9 @@ Compare robot runs on video and see what went differently.
 [Example reports](https://hassenfchouchene.github.io/diffvid/demo/) ·
 [Try it in Colab](https://colab.research.google.com/github/HassenFChouchene/diffvid/blob/main/examples/rollout_diff_colab.ipynb)
 
-<img src="docs/v1_hero_spin_table.gif" width="680" alt="A good run and a failed run side by side. In the failed run the cube is knocked onto the table and the basket stays empty.">
+<img src="docs/v1_hero_spin_table.gif" width="680" alt="Top: taught good demo. Bottom-left: unseen good run (PASS). Bottom-right: failed run where the cube is knocked onto the table and the basket stays empty (FAIL).">
 
-<sub>Left: a good run. Right: the cube is knocked onto the table and never reaches the basket.</sub>
+<sub>Top: a taught good demo. Bottom-left: an unseen good run (PASS). Bottom-right: a failed run where the cube is knocked onto the table and never reaches the basket (FAIL).</sub>
 
 </div>
 
@@ -85,8 +85,8 @@ A **difference** is shown but the run still passes: `SLOWER`, `FASTER`, `SLOW ST
 | :---: | :---: |
 | ![Two grocery items put into the wrong bins](docs/v1_groceries_wrong_bin.gif) | ![The red cup ends next to the target cup](docs/v1_glasses_not_placed.gif) |
 | Two grocery items go into each other's bins. `WRONG TARGET` twice and `WRONG LAYOUT`. | An ACT policy puts the red cup next to the target cup. `NOT PLACED` and `SLOW STEP`. |
-| ![The block slides off the turntable and out of view](docs/v1_spin_dropped.gif) | ![A good run that passes](docs/v1_glasses_good_pass.gif) |
-| The block slides off the turntable and out of view. `DROPPED` at 9.6 s and `INCOMPLETE` for the basket. | A good run with the cup in a slightly different spot and another arm path. PASS. |
+| ![The block slides off the turntable and out of view](docs/v1_spin_dropped.gif) | ![Two unseen good runs that both pass](docs/v1_glasses_good_pass.gif) |
+| The block slides off the turntable and out of view. `DROPPED` at 9.6 s and `INCOMPLETE` for the basket. | Two unseen good runs with the cup in different spots and arm paths. Both PASS. |
 | ![The cube is dropped and the run ends early](docs/v1_spin_ends_early.gif) | ![A knocked cup and a slow step](docs/v1_glasses_unexpected.gif) |
 | The cube is dropped at 5.6 s. `DROPPED`, `INCOMPLETE`, `ENDS EARLY` and `MORE TIME`. | A knocked cup and a step 4.3 s slower than normal. `UNEXPECTED`, `NOT PLACED`, `SLOW STEP`. |
 
