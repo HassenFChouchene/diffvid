@@ -4,14 +4,14 @@
 
 Compare robot runs on video and see what went differently.
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/HassenFChouchene/diffvid/blob/main/LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab)
 [![Tests](https://github.com/HassenFChouchene/diffvid/actions/workflows/ci.yml/badge.svg)](https://github.com/HassenFChouchene/diffvid/actions/workflows/ci.yml)
 
 [Example reports](https://hassenfchouchene.github.io/diffvid/demo/) ·
 [Try it in Colab](https://colab.research.google.com/github/HassenFChouchene/diffvid/blob/main/examples/rollout_diff_colab.ipynb)
 
-<img src="docs/v1_hero_spin_table.gif" width="680" alt="Top: taught good demo. Bottom-left: unseen good run (PASS). Bottom-right: failed run where the cube is knocked onto the table and the basket stays empty (FAIL).">
+<img src="https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_hero_spin_table.gif" width="680" alt="Top: taught good demo. Bottom-left: unseen good run (PASS). Bottom-right: failed run where the cube is knocked onto the table and the basket stays empty (FAIL).">
 
 <sub>Top: a taught good demo. Bottom-left: an unseen good run (PASS). Bottom-right: a failed run where the cube is knocked onto the table and never reaches the basket (FAIL).</sub>
 
@@ -91,11 +91,11 @@ A **difference** is shown but the run still passes: `SLOWER`, `FASTER`, `SLOW ST
 
 | | |
 | :---: | :---: |
-| ![Two grocery items put into the wrong bins](docs/v1_groceries_wrong_bin.gif) | ![The red cup ends next to the target cup](docs/v1_glasses_not_placed.gif) |
+| ![Two grocery items put into the wrong bins](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_groceries_wrong_bin.gif) | ![The red cup ends next to the target cup](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_glasses_not_placed.gif) |
 | Two grocery items go into each other's bins. `WRONG TARGET` twice and `WRONG LAYOUT`. | An ACT policy puts the red cup next to the target cup. `NOT PLACED` and `SLOW STEP`. |
-| ![The block slides off the turntable and out of view](docs/v1_spin_dropped.gif) | ![Two unseen good runs that both pass](docs/v1_glasses_good_pass.gif) |
+| ![The block slides off the turntable and out of view](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_spin_dropped.gif) | ![Two unseen good runs that both pass](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_glasses_good_pass.gif) |
 | The block slides off the turntable and out of view. `DROPPED` at 9.6 s and `INCOMPLETE` for the basket. | Two unseen good runs with the cup in different spots and arm paths. Both PASS. |
-| ![The cube is dropped and the run ends early](docs/v1_spin_ends_early.gif) | ![A knocked cup and a slow step](docs/v1_glasses_unexpected.gif) |
+| ![The cube is dropped and the run ends early](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_spin_ends_early.gif) | ![A knocked cup and a slow step](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_glasses_unexpected.gif) |
 | The cube is dropped at 5.6 s. `DROPPED`, `INCOMPLETE`, `ENDS EARLY` and `MORE TIME`. | A knocked cup and a step 4.3 s slower than normal. `UNEXPECTED`, `NOT PLACED`, `SLOW STEP`. |
 
 The glasses runs come from a dataset that was not used while building the tool.
@@ -224,4 +224,4 @@ Models: DINOv2, Grounding DINO tiny, SAM 2.1 small and LocoTrack-S, all Apache-2
 }
 ```
 
-The code is under the [Apache License 2.0](LICENSE). Contributions are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md).
+The code is under the [Apache License 2.0](https://github.com/HassenFChouchene/diffvid/blob/main/LICENSE). Contributions are welcome, see [CONTRIBUTING.md](https://github.com/HassenFChouchene/diffvid/blob/main/CONTRIBUTING.md).
