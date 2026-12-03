@@ -27,12 +27,15 @@ COLOR_DIFF = 25.0     # CIE Lab chroma distance (Delta ab) above which B's objec
 @functools.lru_cache(maxsize=1)
 def _detector():
     import os
-    import torch
     os.environ.setdefault("USE_TF", "0")               # PyTorch only; don't import an installed TensorFlow
     from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
+    from .world.models import quiet_model_load, select_device
     name = "IDEA-Research/grounding-dino-tiny"
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    return AutoProcessor.from_pretrained(name), AutoModelForZeroShotObjectDetection.from_pretrained(name).to(dev).eval()
+    dev = select_device()
+    with quiet_model_load():
+        proc = AutoProcessor.from_pretrained(name)
+        mod = AutoModelForZeroShotObjectDetection.from_pretrained(name)
+    return proc, mod.to(dev).eval()
 
 
 def detect(frames, idx, query, min_score=DETECT_MIN):

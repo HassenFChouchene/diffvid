@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rollout-diff"
-version = "1.0.0"
+version = "1.0.1"
 description = "A git diff for robot runs: teach from a few good runs and check new rollouts (or diff two videos) for end-state, object-level, and timing failures — no VLM, no training, 100% Apache-2.0."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -25,7 +25,7 @@ dependencies = ["numpy", "scipy", "opencv-python", "pillow", "torch", "pandas", 
 [project.optional-dependencies]
 objects = ["transformers>=4.40"]                  # --object: Grounding DINO tiny (Apache-2.0)
 track = ["einops"]                                # --track: LocoTrack-S point tracking (Apache-2.0)
-world = ["transformers>=4.51", "scipy"]           # --world-diff / teach / check --objects: SAM 2.1 + Grounding DINO (Apache-2.0)
+world = ["transformers>=4.51", "torchvision", "scipy"]  # --world-diff / teach / check --objects: SAM 2.1 + Grounding DINO (Apache-2.0)
 explain = ["transformers>=4.49", "accelerate", "qwen-vl-utils"]  # --explain: local HF VLM (or use Ollama with 0 extra deps)
 
 [project.urls]

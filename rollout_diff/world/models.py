@@ -1,6 +1,9 @@
 """Lazy cached Apache-2.0 models: DINOv2-reg, Grounding DINO tiny, SAM 2.1 small (image and video)."""
+import contextlib
 import functools
 import os
+import sys
+import warnings
 
 import cv2
 import numpy as np
@@ -8,49 +11,112 @@ import numpy as np
 from .config import G, GRID_SIZE
 
 os.environ.setdefault("USE_TF", "0")
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+
+_WARNED_CPU = False
+
+
+def select_device(log=None):
+    """Return 'cuda' when available, else 'cpu' after printing a single clear install hint."""
+    global _WARNED_CPU
+    import torch
+    if torch.cuda.is_available():
+        return "cuda"
+    if not _WARNED_CPU:
+        _WARNED_CPU = True
+        emit = log or (lambda msg: print(msg, file=sys.stderr, flush=True))
+        if getattr(torch.version, "cuda", None) is None:
+            emit(
+                "warning: PyTorch is CPU-only (no CUDA support), so runs will be very slow. "
+                "On Windows, 'pip install torch' installs the CPU build by default. "
+                "If you have an NVIDIA GPU, install CUDA PyTorch first:\n"
+                "  pip install --force-reinstall torch torchvision --index-url https://download.pytorch.org/whl/cu128"
+            )
+        else:
+            emit(
+                "warning: no NVIDIA CUDA GPU available, running on CPU (runs will be very slow). "
+                "Check your GPU driver or 'nvidia-smi'."
+            )
+    return "cpu"
+
+
+@contextlib.contextmanager
+def quiet_model_load():
+    """Silence harmless transformers/xFormers/triton warnings & noisy shard bars during model init."""
+    tlog = None
+    prev_verb = None
+    had_pbar = None
+    try:
+        from transformers.utils import logging as tlog
+        prev_verb = tlog.get_verbosity()
+        tlog.set_verbosity_error()
+        if hasattr(tlog, "is_progress_bar_enabled") and hasattr(tlog, "disable_progress_bar"):
+            had_pbar = tlog.is_progress_bar_enabled()
+            tlog.disable_progress_bar()
+    except Exception:
+        tlog = None
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"xFormers is not available.*", category=UserWarning)
+        warnings.filterwarnings("ignore", message=r"Failed to find CUDA\.", category=UserWarning)
+        try:
+            yield
+        finally:
+            if tlog is not None:
+                if prev_verb is not None:
+                    tlog.set_verbosity(prev_verb)
+                if had_pbar and hasattr(tlog, "enable_progress_bar"):
+                    tlog.enable_progress_bar()
 
 
 @functools.lru_cache(maxsize=1)
 def _dinov2_reg():
     import torch
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    m = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14_reg").to(dev).eval()
+    dev = select_device()
+    with quiet_model_load():
+        m = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14_reg", verbose=False).to(dev).eval()
     return m.half() if dev == "cuda" else m
 
 
 @functools.lru_cache(maxsize=1)
 def _gdino():
-    import torch
     from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
     name = "IDEA-Research/grounding-dino-tiny"
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    dev = select_device()
     local_only = os.environ.get("HF_HUB_OFFLINE", "0") == "1"
-    try:
-        proc = AutoProcessor.from_pretrained(name, local_files_only=True)
-        mod = AutoModelForZeroShotObjectDetection.from_pretrained(name, local_files_only=True)
-    except Exception:
-        if local_only:
+    with quiet_model_load():
+        try:
+            proc = AutoProcessor.from_pretrained(name, local_files_only=True)
+            mod = AutoModelForZeroShotObjectDetection.from_pretrained(name, local_files_only=True)
+        except ImportError:
             raise
-        proc = AutoProcessor.from_pretrained(name)
-        mod = AutoModelForZeroShotObjectDetection.from_pretrained(name)
+        except Exception:
+            if local_only:
+                raise
+            print("downloading Grounding DINO tiny (first run only; cached afterwards) ...", flush=True)
+            proc = AutoProcessor.from_pretrained(name)
+            mod = AutoModelForZeroShotObjectDetection.from_pretrained(name)
     return proc, mod.to(dev).eval()
 
 
 @functools.lru_cache(maxsize=1)
 def _sam2():
-    import torch
     from transformers import Sam2Model, Sam2Processor
     name = "facebook/sam2.1-hiera-small"
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    dev = select_device()
     local_only = os.environ.get("HF_HUB_OFFLINE", "0") == "1"
-    try:
-        proc = Sam2Processor.from_pretrained(name, local_files_only=True)
-        mod = Sam2Model.from_pretrained(name, local_files_only=True)
-    except Exception:
-        if local_only:
+    with quiet_model_load():
+        try:
+            proc = Sam2Processor.from_pretrained(name, local_files_only=True)
+            mod = Sam2Model.from_pretrained(name, local_files_only=True)
+        except ImportError:
             raise
-        proc = Sam2Processor.from_pretrained(name)
-        mod = Sam2Model.from_pretrained(name)
+        except Exception:
+            if local_only:
+                raise
+            print("downloading SAM 2.1 small (first run only; cached afterwards) ...", flush=True)
+            proc = Sam2Processor.from_pretrained(name)
+            mod = Sam2Model.from_pretrained(name)
     return proc, mod.to(dev).eval()
 
 
@@ -59,17 +125,21 @@ def _sam2_video():
     import torch
     from transformers import Sam2VideoModel, Sam2VideoProcessor
     name = "facebook/sam2.1-hiera-small"
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    dev = select_device()
     dtype = torch.bfloat16 if dev == "cuda" else torch.float32
     local_only = os.environ.get("HF_HUB_OFFLINE", "0") == "1"
-    try:
-        proc = Sam2VideoProcessor.from_pretrained(name, local_files_only=True)
-        mod = Sam2VideoModel.from_pretrained(name, local_files_only=True)
-    except Exception:
-        if local_only:
+    with quiet_model_load():
+        try:
+            proc = Sam2VideoProcessor.from_pretrained(name, local_files_only=True)
+            mod = Sam2VideoModel.from_pretrained(name, local_files_only=True)
+        except ImportError:
             raise
-        proc = Sam2VideoProcessor.from_pretrained(name)
-        mod = Sam2VideoModel.from_pretrained(name)
+        except Exception:
+            if local_only:
+                raise
+            print("downloading SAM 2.1 small video tracker (first run only; cached afterwards) ...", flush=True)
+            proc = Sam2VideoProcessor.from_pretrained(name)
+            mod = Sam2VideoModel.from_pretrained(name)
     return proc, mod.to(dev, dtype=dtype).eval(), dev, dtype
 
 

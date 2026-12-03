@@ -5,10 +5,18 @@ Quick 3-line Python API:
     d = rd.diff("good.mp4", "new.mp4", world_diff=True)
     d.save_html("report.html")   # or d.save_video("diff.mp4") / d.save_video("diff.gif")
 """
-import json
-from pathlib import Path
+import json as _json
+import os as _os
+import warnings as _warnings
+from pathlib import Path as _Path
 
-__version__ = "1.0.0"
+_os.environ.setdefault("USE_TF", "0")                         # PyTorch only; ignore broken TensorFlow installs
+_os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # Windows non-Developer-Mode warning spam
+_os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")   # keep CLI output calm; set to 0 to re-enable
+_warnings.filterwarnings("ignore", message=r"Failed to find CUDA\.", category=UserWarning)
+_warnings.filterwarnings("ignore", message=r"xFormers is not available.*", category=UserWarning)
+
+__version__ = "1.0.1"
 
 
 class DiffResult:
@@ -45,7 +53,7 @@ class DiffResult:
     def save_html(self, path):
         """Write the interactive synced HTML report to `path`."""
         from .report import write_html
-        p = Path(path)
+        p = _Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         write_html(self.raw, self.fa, self.fb, str(p), self.name_a, self.name_b,
                    min_s=self.min_s, floor_note=self.note, gated=self.gated)
@@ -72,9 +80,9 @@ class DiffResult:
             items=self.items,
         )
         if path is not None:
-            p = Path(path)
+            p = _Path(path)
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps(payload, indent=1, default=float), encoding="utf-8")
+            p.write_text(_json.dumps(payload, indent=1, default=float), encoding="utf-8")
         return payload
 
     def log_wandb(self, run=None, prefix="rollout_diff", include_html=True):
@@ -94,7 +102,7 @@ class DiffResult:
         }
         if include_html:
             with tempfile.TemporaryDirectory() as td:
-                hp = self.save_html(Path(td) / "report.html")
+                hp = self.save_html(_Path(td) / "report.html")
                 metrics[f"{prefix}/report"] = wandb.Html(hp.read_text(encoding="utf-8"))
         target.log(metrics)
         return metrics

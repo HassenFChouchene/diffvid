@@ -2,6 +2,18 @@
 
 All notable changes to `rollout-diff` are documented here.
 
+## [1.0.1] — 2026-12-03
+
+### Fixed
+- `--cam` is optional: LeRobot runs pick a fixed (non-wrist) camera and print the available camera names.
+- Calmer output: no Hugging Face symlink warnings, progress bars or harmless transformers warnings.
+- A clear warning, with the install command, when PyTorch is CPU-only (the Windows `pip install torch` default).
+- `teach` explains a task with 0 fixed regions; `check` and its report suggest `--objects` when a pass had mid-run moments.
+- `check` prints PASS / FAIL and counts passed, passed with differences, and failed runs.
+- Reports say "region" everywhere; region labels stay inside the picture.
+- CI: the benchmark test skips without the downloaded data; `torchvision` added to the `world` extra.
+- Shorter README, with a CUDA PyTorch install note for Windows.
+
 ## [1.0.0] — 2026-12-02
 
 ### Added

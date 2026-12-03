@@ -97,8 +97,10 @@ def load_run(spec, fps=10, cam="side"):
 @functools.lru_cache(maxsize=1)
 def _dinov2():
     import torch
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    m = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14").to(dev).eval()
+    from .world.models import quiet_model_load, select_device
+    dev = select_device()
+    with quiet_model_load():
+        m = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14", verbose=False).to(dev).eval()
     return m.half() if dev == "cuda" else m
 
 

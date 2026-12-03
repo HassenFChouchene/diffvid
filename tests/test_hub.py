@@ -155,3 +155,45 @@ def test_space_app_helpers_enforce_duration_limit_and_iframe_js(tmp_path):
     first_ex = next(iter(mod.EXAMPLES))
     ex_iframe, ex_path = mod.load_example_html(first_ex)
     assert Path(ex_path).exists() and "<iframe srcdoc=" in ex_iframe
+
+
+def test_camera_resolution_auto_singular_and_deduped(tmp_path):
+    """Auto camera selection lists available cameras, handles singular observation.image, and deduplicates per repo."""
+    info_multi = {
+        "features": {
+            "observation.images.wrist": {"dtype": "video"},
+            "observation.images.logitech_1": {"dtype": "video"},
+            "observation.images.logitech_2": {"dtype": "video"},
+        }
+    }
+    msgs = []
+    assert hub._resolve_cam_key(info_multi, None, log=msgs.append) == "observation.images.logitech_1"
+    assert "logitech_1" in msgs[0] and "logitech_2" in msgs[0] and "--cam" in msgs[0]
+
+    # Deduplicated when source is passed repeatedly (e.g. 6 episodes of same dataset)
+    hub._CAM_NOTED.clear()
+    dedup = []
+    for _ in range(4):
+        hub._resolve_cam_key(info_multi, None, log=dedup.append, source="org/ds_dedup")
+    assert len(dedup) == 1
+
+    # Explicit unknown camera lists available names and switches to non-wrist camera
+    miss = []
+    assert hub._resolve_cam_key(info_multi, "top", log=miss.append) == "observation.images.logitech_1"
+    assert "not in dataset" in miss[0] and "logitech_2" in miss[0]
+
+    # Singular image keys (e.g. observation.image / observation.image2) work with both auto and exact --cam
+    info_singular = {
+        "features": {
+            "observation.image": {"dtype": "video"},
+            "observation.image2": {"dtype": "video"},
+        }
+    }
+    assert hub._resolve_cam_key(info_singular, "observation.image2", log=None) == "observation.image2"
+    assert hub._resolve_cam_key(info_singular, None, log=None) == "observation.image"
+
+    # list_cameras reads local meta/info.json cleanly
+    ds = tmp_path / "local_ds"
+    (ds / "meta").mkdir(parents=True)
+    (ds / "meta/info.json").write_text(json.dumps(info_multi), encoding="utf-8")
+    assert hub.list_cameras(str(ds)) == ["wrist", "logitech_1", "logitech_2"]

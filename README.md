@@ -33,6 +33,12 @@ You need Python 3.10+ and an NVIDIA GPU. The models download on the first run.
 pip install "rollout-diff[world] @ git+https://github.com/HassenFChouchene/diffvid.git"
 ```
 
+> **Windows (NVIDIA GPU):** `pip install torch` on Windows installs the CPU-only build by default.
+> Install CUDA PyTorch first (otherwise runs will be very slow; `rollout-diff` warns if it detects CPU-only PyTorch):
+> ```bash
+> pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+> ```
+
 ## Teach once, check every run
 
 ```bash
@@ -57,11 +63,13 @@ Some things to know:
 
 - 3 to 5 good runs are enough to start. The timing checks need at least 4.
 - A run can be an mp4, a folder of mp4s, or a LeRobot dataset, local or on the Hugging Face Hub
-  (`--cam top` picks the camera, `--episodes 0-19` the episodes; the default is the first 5).
+  (`--episodes 0-19` picks the episodes; default is the first 5).
+  `--cam` is optional: leave it out and `rollout-diff` picks a fixed (non-wrist) camera automatically and prints all available camera names so you can switch with `--cam <name>`.
+- If `teach` reports `0 fixed end-state region(s)`, that is normal when objects return to their start spot or end in varying places — `check` still watches the workspace for `UNEXPECTED` leftovers and timing shifts.
 - Every run gets PASS or FAIL and its own HTML report with both videos playing in sync.
   The exit code is 1 when a run fails, so you can use it in CI.
-- `--objects` also follows every object the robot moves with SAM 2.1. It catches more
-  (wrong bin, dropped, still in the gripper) but is about 4 times slower and fails more good runs on busy scenes.
+- `--objects` (passed to both `teach` and `check`) also follows every object the robot moves with SAM 2.1. It catches more
+  (wrong bin, dropped, still in the gripper, low-contrast items) but is about 4 times slower and fails more good runs on busy scenes.
 
 ## What it reports
 

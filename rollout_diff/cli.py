@@ -40,7 +40,8 @@ def _make_logger(quiet=False):
 
 
 def _common(ap):
-    ap.add_argument("--cam", default="side", help="camera name for LeRobot folders (e.g. side, top)")
+    ap.add_argument("--cam", default=None,
+                    help="camera name for LeRobot datasets (default: auto-pick a fixed camera and list available ones)")
     ap.add_argument("--fp", choices=["global", "residual"], default="global",
                     help="global: whole-image fingerprint; residual: ignore the static scene (robot small in view)")
     ap.add_argument("--fps", type=int, default=10)
@@ -224,7 +225,21 @@ def main(argv=None):
     if argv and argv[0] in ("teach", "check"):         # learn the task from good runs, then check any run
         from . import teach
         return (teach.main_teach if argv[0] == "teach" else teach.main_check)(argv[1:])
-    ap = argparse.ArgumentParser(prog="rollout-diff", description="Compare two videos of the same robot job.")
+    ap = argparse.ArgumentParser(
+        prog="rollout-diff",
+        description="Compare robot runs on video and see what went differently.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "commands:\n"
+            "  rollout-diff teach GOOD... --out task.teach         learn a task from a few good runs\n"
+            "  rollout-diff check task.teach RUNS... --out c.html  check new runs against a taught task\n"
+            "  rollout-diff batch A B --out dashboard/             compare two folders or datasets\n"
+            "  rollout-diff calibrate REF GOOD... --out f.json     calibrate two-video timing thresholds\n"
+            "  rollout-diff A B --world-diff --out report.html     compare just two runs directly\n"
+            "\n"
+            "Run 'rollout-diff <command> --help' for command-specific options."
+        ),
+    )
     ap.add_argument("a", help="reference run: video file or LeRobot folder#episode")
     ap.add_argument("b", help="run to check")
     _common(ap)

@@ -7,9 +7,47 @@ Downloads ONLY `meta/info.json`, the single metadata parquet shard (v3.0), and t
 containing the requested episode — never the whole dataset.
 """
 import json
+import os
 from pathlib import Path
 
 import pandas as pd
+
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+
+_CAM_NOTED = set()
+_LAST_CAM = {}
+
+
+def _short_cam(key):
+    return str(key).removeprefix("observation.images.")
+
+
+def _camera_keys(info):
+    """All video/image camera keys in a LeRobot info.json (supports observation.images.* and singular image keys)."""
+    feats = info.get("features") or {}
+    keys = []
+    for k, v in feats.items():
+        is_img_prefix = k.startswith("observation.images.") and (
+            not isinstance(v, dict) or v.get("dtype") in (None, "video", "image")
+        )
+        is_vid_dtype = isinstance(v, dict) and v.get("dtype") in ("video", "image")
+        if is_img_prefix or is_vid_dtype:
+            keys.append(k)
+    return keys
+
+
+def list_cameras(root_or_repo):
+    """Return short camera names advertised by a local or Hugging Face Hub LeRobot dataset."""
+    hub = is_hub_repo(root_or_repo)
+    info_path = _hf_download(root_or_repo, "meta/info.json") if hub else Path(root_or_repo) / "meta/info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8"))
+    return [_short_cam(k) for k in _camera_keys(info)]
+
+
+def last_resolved_cam(root_or_repo):
+    """Short camera name most recently resolved for `root_or_repo`, or None."""
+    return _LAST_CAM.get(str(root_or_repo))
 
 
 def is_hub_repo(spec_root):
@@ -43,22 +81,35 @@ def _hf_list_files(repo_id):
     return list(list_repo_files(repo_id=repo_id, repo_type="dataset"))
 
 
-def _resolve_cam_key(info, cam, log=print):
-    """Resolve `--cam` to a LeRobot `observation.images.<name>` key, falling back to the best fixed-cam key."""
-    exact = cam if str(cam).startswith("observation.images.") else f"observation.images.{cam}"
+def _resolve_cam_key(info, cam, log=print, *, source=None):
+    """Resolve `--cam` to a LeRobot camera feature key, auto-picking the best fixed camera when omitted or missing."""
     feats = info.get("features") or {}
-    if exact in feats:
-        return exact
-    vid_keys = [k for k, v in feats.items()
-                if k.startswith("observation.images.") and (not isinstance(v, dict) or v.get("dtype") in (None, "video", "image"))]
+    auto = cam is None or str(cam).strip() in ("", "auto")
+    exact = ""
+    if not auto:
+        cam_s = str(cam).strip()
+        if cam_s in feats:
+            return cam_s
+        exact = cam_s if cam_s.startswith("observation.images.") else f"observation.images.{cam_s}"
+        if exact in feats:
+            return exact
+    vid_keys = _camera_keys(info)
     if not vid_keys:
         return exact
     # Prefer non-wrist fixed cameras when auto-selecting
     non_wrist = [k for k in vid_keys if not any(w in k.lower() for w in ("wrist", "hand", "gripper"))]
     picked = (non_wrist or vid_keys)[0]
-    short = picked.removeprefix("observation.images.")
+    short = _short_cam(picked)
     if log:
-        log(f"note: camera '{cam}' not in dataset (available: {', '.join(k.removeprefix('observation.images.') for k in vid_keys)}); using '{short}'")
+        note_key = None if source is None else (str(source), None if auto else str(cam), picked)
+        if note_key is None or note_key not in _CAM_NOTED:
+            if note_key is not None:
+                _CAM_NOTED.add(note_key)
+            avail = ", ".join(_short_cam(k) for k in vid_keys)
+            if auto:
+                log(f"note: using camera '{short}' (available: {avail}; pass --cam <name> to switch)")
+            else:
+                log(f"note: camera '{cam}' not in dataset (available: {avail}); using '{short}' (pass --cam <name> to switch)")
     return picked
 
 
@@ -117,7 +168,7 @@ def _find_v3_episode_row(root_or_repo, ep, is_hub):
     raise KeyError(f"Episode {ep} not found in {root_or_repo} meta/episodes/*.parquet")
 
 
-def resolve_lerobot_episode(root_or_repo, ep, cam="side", log=print):
+def resolve_lerobot_episode(root_or_repo, ep, cam=None, log=print):
     """Resolve one LeRobot episode (local folder or HF Hub repo id, v2.x or v3.0) to a local video slice.
 
     Returns dict(video_path: Path, first_frame: int, length: int | None, src_fps: float, key: str, version: str).
@@ -132,7 +183,9 @@ def resolve_lerobot_episode(root_or_repo, ep, cam="side", log=print):
             raise FileNotFoundError(f"Not a LeRobot dataset folder (missing meta/info.json): {root_or_repo}")
     info = json.loads(info_path.read_text(encoding="utf-8"))
     src_fps = float(info.get("fps", 30))
-    key = _resolve_cam_key(info, cam, log=log)
+    key = _resolve_cam_key(info, cam, log=log, source=root_or_repo)
+    if key:
+        _LAST_CAM[str(root_or_repo)] = _short_cam(key)
 
     if _is_v3(info):
         row = _find_v3_episode_row(root_or_repo, ep, hub)

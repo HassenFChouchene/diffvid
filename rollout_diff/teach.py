@@ -103,14 +103,18 @@ def _fine_features(start, end):
 
 @functools.lru_cache(maxsize=1)
 def _depth_model():
-    import torch
     from transformers import DepthAnythingForDepthEstimation     # USE_TF=0 is set by .world.models
+    from .world.models import quiet_model_load, select_device
     name = "depth-anything/Depth-Anything-V2-Small-hf"           # Apache-2.0 (Base/Large are non-commercial)
-    try:
-        m = DepthAnythingForDepthEstimation.from_pretrained(name, local_files_only=True)
-    except Exception:
-        m = DepthAnythingForDepthEstimation.from_pretrained(name)
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    dev = select_device()
+    with quiet_model_load():
+        try:
+            m = DepthAnythingForDepthEstimation.from_pretrained(name, local_files_only=True)
+        except ImportError:
+            raise
+        except Exception:
+            print("downloading Depth Anything V2 Small (first run only; cached afterwards) ...", flush=True)
+            m = DepthAnythingForDepthEstimation.from_pretrained(name)
     m = m.to(dev).eval()
     return m.half() if dev == "cuda" else m
 
@@ -470,9 +474,14 @@ def teach(states, runs=(), task="", log=print):
                             LEFT_FLOOR=LEFT_FLOOR, LEFT_MARGIN=LEFT_MARGIN, SHORT_FRAC=SHORT_FRAC,
                             OBJ_THR=OBJ_THR, WRONG_MARGIN=WRONG_MARGIN))
     if log:
-        log(f"taught from {n} good runs: {len(zones)} region(s) "
-            + ", ".join(f"region {z['id']} ({z['where']}) receives in {z['receives_in']}/{n} runs, fill {min(z['fills'])}-{max(z['fills'])} cells"
-                        for z in meta["zones"]))
+        if meta["zones"]:
+            log(f"taught from {n} good runs: {len(zones)} region(s) "
+                + ", ".join(f"region {z['id']} ({z['where']}) receives in {z['receives_in']}/{n} runs, fill {min(z['fills'])}-{max(z['fills'])} cells"
+                            for z in meta["zones"]))
+        else:
+            log(f"taught from {n} good runs: 0 fixed end-state region(s) "
+                "(normal when objects return to their start spot or end in varying places; "
+                "check still watches for unexpected leftovers and timing shifts; add --objects to track moved items)")
     self_bg = _learn_self_bg(states, zones, changed)
     return dict(meta=meta, E_bank=np.stack(E_bank).astype(np.float16), Ve_bank=np.stack(Ve_bank),
                 zones=np.stack(zones) if zones else np.zeros((0, G, G), bool), obj_desc=obj_desc.astype(np.float16),
@@ -856,7 +865,11 @@ def draw(img, items, zones=(), workspace=None):
     for z in zones:
         b = z["box"]
         cv2.rectangle(out, (int(b[0] * w), int(b[1] * h)), (int(b[2] * w), int(b[3] * h)), (200, 160, 40), 1)
-        cv2.putText(out, f"region {z['id']}", (int(b[0] * w) + 3, int(b[1] * h) + 14), 0, 0.45, (200, 160, 40), 1)
+        lbl = f"region {z['id']}"
+        (tw, th), _ = cv2.getTextSize(lbl, 0, 0.45, 1)
+        tx = max(2, min(int(b[0] * w) + 3, w - tw - 3))
+        ty = max(th + 2, min(int(b[1] * h) + 14, h - 4))
+        cv2.putText(out, lbl, (tx, ty), 0, 0.45, (200, 160, 40), 1)
     col = {"UNEXPECTED": (40, 40, 230), "INCOMPLETE": (0, 165, 255), "WRONG TARGET": (200, 40, 200), "WRONG STATE": (178, 145, 8),
            "WRONG SPOT": (237, 58, 124), "SPOT EMPTY": (7, 98, 161), "WRONG LAYOUT": (144, 116, 14), "VANISHED": (60, 18, 190)}
     for i, it in enumerate(items, 1):
@@ -864,7 +877,11 @@ def draw(img, items, zones=(), workspace=None):
         if not b or it.get("kind") == "WRONG LAYOUT":               # timing items & whole-region layout claims: no box
             continue
         cv2.rectangle(out, (int(b[0] * w), int(b[1] * h)), (int(b[2] * w), int(b[3] * h)), col.get(it["kind"], (0, 0, 255)), 2)
-        cv2.putText(out, str(i), (int(b[0] * w) + 3, int(b[3] * h) - 4), 0, 0.6, col.get(it["kind"], (0, 0, 255)), 2)
+        num = str(i)
+        (nw, nh), _ = cv2.getTextSize(num, 0, 0.6, 2)
+        nx = max(2, min(int(b[0] * w) + 3, w - nw - 3))
+        ny = max(nh + 2, min(int(b[3] * h) - 4, h - 4))
+        cv2.putText(out, num, (nx, ny), 0, 0.6, col.get(it["kind"], (0, 0, 255)), 2)
     return out
 
 
@@ -1030,17 +1047,27 @@ def write_report(model, results, out):
     import html as H
     meta = model["meta"]
     zl = "".join(f"<li>region {z['id']} ({z['where']}): receives things in {z['receives_in']}/{meta['n_runs']} good runs, "
-                 f"{min(z['fills'])}-{max(z['fills'])} changed cells</li>" for z in meta["zones"]) or "<li>no zone found</li>"
+                 f"{min(z['fills'])}-{max(z['fills'])} changed cells</li>" for z in meta["zones"]) or (
+        "<li>no fixed end-state region (normal when objects return to their start spot or end in varying places; "
+        "check still watches for unexpected leftovers and timing shifts &mdash; add <code>--objects</code> to track moved items)</li>"
+    )
     cards = []
     li = lambda c: f"<li><b>{H.escape(c['kind'])}</b> {H.escape(c['text'])}<br><span class=ev>{H.escape(c['evidence'])}</span></li>"
+    has_obj_model = bool(meta.get("objects"))
     for r in results:
         fl = [c for c in r["claims"] if c.get("type", "failure") in ("failure", "error")]   # end-state claims fail a run
         df = [c for c in r["claims"] if c.get("type", "failure") == "difference"]
+        nt = r.get("notes") or []
+        note_html = ""
+        if not fl and nt:
+            tip = " &mdash; open the video report to verify, or retry with <code>--objects</code> if something was missed." if not has_obj_model else " &mdash; open the video report to verify."
+            note_html = f"<li class=ev>{len(nt)} mid-run moment(s) noted with no lasting grid change detected{tip}</li>"
         items = (("<li class=hd>Failed</li>" + "".join(map(li, fl)) if fl else "")
                  + ("<li class=hd>Differs from the good runs</li>" + "".join(map(li, df)) if df else "")) \
             or "<li class=ok>matches the good runs: nothing to report</li>"
+        items += note_html
         img = f"<img src='data:image/jpeg;base64,{_b64(draw(r['end_img'], fl, meta['zones'], model.get('workspace')))}'>" if r.get("end_img") is not None else ""
-        state, tag = ("bad", f"failed ({len(fl)})") if fl else (("diff", f"differs ({len(df)})") if df else ("good", "ok"))
+        state, tag = ("bad", f"FAIL ({len(fl)})") if fl else (("diff", f"PASS &middot; {len(df)} diff") if df else ("good", "PASS"))
         link = f" <a href='{H.escape(r['href'])}'>open video report &rarr;</a>" if r.get("href") else ""
         cards.append(f"<section class='card {state}'><h2>{H.escape(r['name'])} <span class=tag>{tag}</span>{link}</h2>"
                      f"<div class=row>{img}<ul>{items}</ul></div></section>")
@@ -1067,8 +1094,8 @@ ul{{margin:0;padding-left:18px;flex:1;min-width:240px}} li{{margin:4px 0}} .ev{{
 every good run's end; INCOMPLETE: a task region changed much less from start to end; WRONG TARGET: an item in one task region
 looks like what good runs leave in another; WRONG STATE / WRONG LAYOUT: a task region's local state or overall arrangement differs
 from the good runs'). Amber = differs: slower or faster,
-or a mid-run moment unlike the good runs at a spot that changed for good. Mid-run moments that leave nothing behind
-(reflections, shadows) are only listed in the video report. Bars come from leave-one-out over the good runs.</p></section>
+or a mid-run moment unlike the good runs at a spot that changed for good. Mid-run moments with no strong lasting grid change
+(reflections, shadows, or subtle low-contrast objects) are only listed in the video report. Bars come from leave-one-out over the good runs.{"" if has_obj_model else " If an obvious failure was missed (such as a low-contrast or dropped object), re-run both <code>teach</code> and <code>check</code> with <code>--objects</code> (SAM 2.1 tracking) or try <code>--small-parts</code>."}</p></section>
 {''.join(cards)}
 </main></body></html>"""
     Path(out).write_text(page, encoding="utf-8")
@@ -1096,7 +1123,8 @@ def _args(prog, extra):
     import argparse
     ap = argparse.ArgumentParser(prog=prog)
     ap.add_argument("--episodes", help="episodes / video indices to use, e.g. '0-4' (default: first 5 of a dataset)")
-    ap.add_argument("--cam", default="side", help="camera name for LeRobot datasets")
+    ap.add_argument("--cam", default=None,
+                    help="camera name for LeRobot datasets (default: auto-pick a fixed camera and list available ones)")
     ap.add_argument("--fps", type=int, default=10)
     ap.add_argument("--mask-model", help="trained robot cut-out (separate package); default: Grounding DINO + SAM 2.1")
     extra(ap)
@@ -1134,7 +1162,11 @@ def main_teach(argv):
         else:
             states.append(run_state(r, fps=args.fps, cam=args.cam, mask_model=mm, fine=True))
     model = teach(states, runs=runs, task=task_text(runs[0]))
-    model["meta"].update(fps=args.fps, cam=args.cam)
+    saved_cam = args.cam
+    if saved_cam is None and "#" in runs[0]:
+        from .hub import last_resolved_cam
+        saved_cam = last_resolved_cam(runs[0].rsplit("#", 1)[0])
+    model["meta"].update(fps=args.fps, cam=saved_cam)
     if args.objects:
         model["meta"]["tracker"] = args.tracker
         model["meta"]["objects"] = objlog.teach_objects(logs, zones=model["zones"])
@@ -1159,7 +1191,8 @@ def main_teach(argv):
     rep = str(Path(args.out).with_suffix(".teach.html"))
     write_report(model, [dict(name=f"good run {i}: {r}", claims=[], end_img=s["end_img"])
                          for i, (r, s) in enumerate(zip(runs, states), 1)], rep)
-    print(f"wrote {args.out}  (teach report: {rep})")
+    prof_note = f"timing: {model['meta']['timing']['profile']} (keep alongside .teach); " if model["meta"].get("timing") else ""
+    print(f"wrote {args.out}  ({prof_note}teach report: {rep})")
     return 0
 
 
@@ -1179,7 +1212,11 @@ def main_check(argv):
         if f:
             Path(f).parent.mkdir(parents=True, exist_ok=True)
     model = load(args.model)
-    fps, cam = model["meta"].get("fps", args.fps), model["meta"].get("cam", args.cam)
+    fps = model["meta"].get("fps", args.fps)
+    cam = args.cam if args.cam is not None else model["meta"].get("cam")
+    if args.objects and not model["meta"].get("objects"):
+        print(f"note: --objects ignored because {args.model} was taught without --objects; "
+              "re-run 'rollout-diff teach ... --objects' first to enable SAM 2.1 tracking.", flush=True)
     runs = expand_runs(args.runs, args.episodes)
     mm = _mask(args)
     out, single = Path(args.out), len(runs) == 1
@@ -1191,6 +1228,9 @@ def main_check(argv):
         try:
             fa_t = load_run(tm["ref"], fps=fps, cam=cam)
             pp = Path(args.model).with_name(tm["profile"])
+            if not pp.exists():
+                print(f"(note: timing profile {pp.name} not found next to {Path(args.model).name}; "
+                      "mid-run UNUSUAL checks disabled)", flush=True)
             tref = (fa_t, fingerprints(fa_t), profile.load(pp) if pp.exists() else None)
         except Exception as exc:
             print(f"(timing check off: timing reference {tm['ref']} could not be loaded: {exc})", flush=True)
@@ -1245,7 +1285,7 @@ def main_check(argv):
                         when = ", ".join(t(a) if a == b else f"{t(a)}-{t(b)}" for a, b in g["spans"])
                         g["info"] = not lasting(ch, g["box"])
                         g["detail"] = (f"unusual at B {when} s ({where(g['box'])}): up to {g['score']:.1f}x what "
-                                       f"normal runs reach there" + ("; nothing lasting there afterwards" if g["info"] else ""))
+                                       f"normal runs reach there" + ("; no lasting grid change detected afterwards" if g["info"] else ""))
                     res["spatial_items"] = unusual + [x for x in sp if x["kind"] != "UNUSUAL"]
                 shown, _ = R.summary(res, 1.0, floor_items)
                 claims += [dict(kind=it["kind"], text=it["text"], box=it.get("box"), evidence="learnt from the good runs")
@@ -1272,7 +1312,7 @@ def main_check(argv):
             for c in claims:
                 c["type"] = "failure" if c["kind"] in END_KINDS else "difference"
             fails = [c for c in claims if c["type"] == "failure"]
-            print(f"[{i}/{len(runs)}] {r}: " + (f"FAILED ({len(fails)})" if fails else "OK")
+            print(f"[{i}/{len(runs)}] {r}: " + (f"FAIL ({len(fails)})" if fails else "PASS")
                   + (f", {len(claims) - len(fails)} difference(s)" if len(claims) > len(fails) else "")
                   + (f" | {info}" if info else ""), flush=True)
             for c in sorted(claims, key=lambda c: c["type"] != "failure"):
@@ -1310,7 +1350,14 @@ def main_check(argv):
                                                for r in results], indent=1), encoding="utf-8")
     n_bad = sum(1 for r in results if failed(r))
     n_diff = sum(1 for r in results if r["claims"] and not failed(r))
-    print(f"checked {len(results)} run(s): {n_bad} failed, {n_diff} only differ from the good runs - report {out}")
+    n_ok = len(results) - n_bad - n_diff
+    print(f"checked {len(results)} run(s): {n_ok} passed, {n_diff} passed with differences, {n_bad} failed - report {out}")
+    obj_active = bool(args.objects and model["meta"].get("objects"))
+    has_unusual_pass = any((not failed(r)) and r.get("notes") for r in results)
+    if not obj_active and (has_unusual_pass or (not model["meta"].get("zones") and n_bad < len(results))):
+        print("hint: some passing runs had transient mid-run differences (or the task has 0 fixed regions). "
+              "If a real failure was missed (e.g. a dropped or low-contrast object), inspect the HTML report "
+              "or re-run both 'teach' and 'check' with --objects (or try --small-parts).")
     return 1 if n_bad else 0
 
 

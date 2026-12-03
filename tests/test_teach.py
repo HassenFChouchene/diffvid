@@ -396,3 +396,61 @@ def test_video_report_waits_for_settled_box_and_maps_progressive_track_steps(tmp
     assert by_k["NOT PLACED"]["track_steps"] == [12, 18, 23, 28]
     # STILL HELD only shows in the final 2 seconds (frames >= 19), NOT at frame 5!
     assert by_k["STILL HELD"]["steps"][0] >= 19, f"STILL HELD drew too early: {by_k['STILL HELD']['steps']}"
+
+
+def test_zero_region_teach_message_and_html_hint(tmp_path):
+    """Tasks with 0 fixed end-state regions log a reassuring message and show --objects hint in HTML."""
+    logs = []
+    # Return-to-start runs: end equals start, so 0 fixed changed regions
+    idle = lambda: run([], [])
+    model = T.teach([idle() for _ in range(3)], log=logs.append)
+    assert model["meta"]["zones"] == []
+    assert any("0 fixed end-state region(s)" in m and "normal" in m and "--objects" in m for m in logs)
+
+    out = tmp_path / "check.html"
+    note = dict(kind="UNUSUAL", text="unusual at B 2.0 s", box=[0.2, 0.2, 0.4, 0.4], type="info", evidence="no lasting change")
+    T.write_report(model, [dict(name="ep0", claims=[], notes=[note], end_img=idle()["end_img"], href="ep0.html")], out)
+    html = out.read_text(encoding="utf-8")
+    assert "no fixed end-state region" in html
+    assert "1 mid-run moment(s) noted" in html and "--objects" in html
+    assert "PASS" in html and "no zone found" not in html
+
+
+def test_draw_clamps_right_edge_region_label():
+    """Region label near x=1.0 stays inside the image width instead of clipping off the right border."""
+    img = np.zeros((100, 120, 3), np.uint8)
+    drawn = T.draw(img, [], zones=[dict(id=1, box=[0.90, 0.40, 1.0, 0.70])])
+    # Clamped label starts to the left of x=0.90*120=108 so pixels exist in [50..107] on label rows
+    assert drawn[40:60, 50:107].sum() > 0
+
+
+def test_cpu_only_warning_and_packaging_and_cli_help(monkeypatch, capsys):
+    """select_device warns once for CPU-only PyTorch, pyproject declares torchvision, and --help lists subcommands."""
+    import re
+    from pathlib import Path
+    import torch
+    from rollout_diff.world import models
+
+    root = Path(__file__).resolve().parent.parent
+    world_line = re.search(r"^world = \[(.*?)\]", (root / "pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)
+    world_deps = [d.strip().strip("'\"").lower() for d in world_line.split(",")]   # no tomllib: CI also runs Python 3.10
+    assert any(d.startswith("torchvision") for d in world_deps)
+
+    # CPU-only PyTorch warning emits Windows cu128 fix once
+    monkeypatch.setattr(models, "_WARNED_CPU", False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.version, "cuda", None)
+    msgs = []
+    assert models.select_device(log=msgs.append) == "cpu"
+    assert models.select_device(log=msgs.append) == "cpu"
+    assert len(msgs) == 1 and "CPU-only" in msgs[0] and "download.pytorch.org/whl/cu128" in msgs[0]
+
+    # Top-level --help advertises teach/check/batch/calibrate
+    from rollout_diff import cli
+    import pytest
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--help"])
+    assert exc.value.code == 0
+    help_txt = capsys.readouterr().out
+    for cmd in ("rollout-diff teach", "rollout-diff check", "rollout-diff batch", "rollout-diff calibrate"):
+        assert cmd in help_txt
