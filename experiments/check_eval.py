@@ -2,7 +2,7 @@
 after the failure/difference split, from one run per task.
 
     python experiments/check_eval.py                         # every task (data/teach_eval + data/check_eval manifests)
-    python experiments/check_eval.py --tasks cups screws --mask-model lastm5a.pt --tag m5
+    python experiments/check_eval.py --tasks cups screws --objects --tag objects
 
 Per task: teach from its good runs, check its labelled runs (--json), then score each run:
   before   = flagged when the check printed anything (any claim, also mid-run moments that left nothing behind)
