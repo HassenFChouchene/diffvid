@@ -26,7 +26,7 @@ def _locotrack_model():
         from ._locotrack.locotrack_model import LocoTrack
     except ImportError as exc:
         raise ImportError(
-            "Point tracking (--track) requires einops and huggingface-hub: pip install 'rollout-diff[track]'"
+            "Point tracking (--track) requires einops and huggingface-hub: pip install 'diffvid[track]'"
         ) from exc
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     ckpt = hf_hub_download(repo_id=LOCOTRACK_REPO, filename=LOCOTRACK_FILE, repo_type="dataset",

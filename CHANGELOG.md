@@ -4,6 +4,8 @@ All notable changes to `rollout-diff` are documented here.
 
 ## [1.0.1] — 2026-12-03
 
+First release on PyPI, as `diffvid` (`rollout-diff` is too close to an existing PyPI project). The command stays `rollout-diff` and the Python import stays `rollout_diff`.
+
 ### Fixed
 - `--cam` is optional: LeRobot runs pick a fixed (non-wrist) camera and print the available camera names.
 - Calmer output: no Hugging Face symlink warnings, progress bars or harmless transformers warnings.

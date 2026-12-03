@@ -3,7 +3,7 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "rollout-diff"
+name = "diffvid"
 version = "1.0.1"
 description = "A git diff for robot runs: teach from a few good runs and check new rollouts (or diff two videos) for end-state, object-level, and timing failures — no VLM, no training, 100% Apache-2.0."
 readme = "README.md"

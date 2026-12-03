@@ -1,2 +1,2 @@
 gradio>=5.0
-rollout-diff[world]>=0.3.0
+diffvid[world]>=1.0.1

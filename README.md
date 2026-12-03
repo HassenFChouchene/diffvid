@@ -30,8 +30,12 @@ There is no VLM and nothing to train. The models (DINOv2, Grounding DINO, SAM 2.
 You need Python 3.10+ and an NVIDIA GPU. The models download on the first run.
 
 ```bash
-pip install "rollout-diff[world] @ git+https://github.com/HassenFChouchene/diffvid.git"
+pip install "diffvid[world]"
+# or the newest code from GitHub:
+pip install "diffvid[world] @ git+https://github.com/HassenFChouchene/diffvid.git"
 ```
+
+The package is called `diffvid`; the command it installs is `rollout-diff`.
 
 > **Windows (NVIDIA GPU):** `pip install torch` on Windows installs the CPU-only build by default.
 > Install CUDA PyTorch first (otherwise runs will be very slow; `rollout-diff` warns if it detects CPU-only PyTorch):

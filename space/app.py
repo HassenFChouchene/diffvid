@@ -49,7 +49,7 @@ def validate_uploads(path_a, path_b, max_seconds=MAX_VIDEO_SECONDS):
             return f"Could not read {label} video file. Please upload a standard .mp4/.mov/.webm clip."
         if dur > max_seconds + 0.5:
             return (f"{label} is {dur:.1f} s long — live web runs are capped at {max_seconds:.0f} s. "
-                    "Trim the clip or run locally with `pip install rollout-diff`.")
+                    "Trim the clip or run locally with `pip install diffvid`.")
     return None
 
 
@@ -131,7 +131,7 @@ def build_app():
             "# rollout-diff — A git diff for robot runs\n"
             "Two fixed-camera videos of the **same robot job in the same start scene** in -> "
             "**where and when** they differ out. No VLM, no training, Apache-2.0.\n\n"
-            "[GitHub](https://github.com/HassenFChouchene/diffvid) · `pip install \"rollout-diff[world]\"`"
+            "[GitHub](https://github.com/HassenFChouchene/diffvid) · `pip install \"diffvid[world]\"`"
         )
         with gr.Tabs():
             with gr.Tab("Instant Examples (no GPU wait)"):
