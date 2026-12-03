@@ -983,24 +983,31 @@ def write_video_report(model, ref, run, fa, fb, claims, out, fps=10, res=None, f
         res["items"] = []             # timing against one good run is not part of a check: only taught items are shown
     (sa, ea), (sb, eb) = res["trim_a"], res["trim_b"]
     na, nb, w = ea - sa, eb - sb, int(2 * fps)
+    end_only = {"INCOMPLETE", "STILL HELD", "NOT MOVED"}
+    settle_kinds = {"UNEXPECTED", "WRONG TARGET", "WRONG STATE", "WRONG SPOT",
+                    "NOT PLACED", "DROPPED", "WRONG POSE", "SLIGHT SHIFT", "POSE DIFF", "EXTRA"}
     items = []
     for c in claims:
         if c["kind"] not in R.COLORS:
             continue
-        if c["kind"] == "INCOMPLETE":
+        if c["kind"] in end_only:
             t0 = max(0, nb - 1 - w)
         elif c["kind"] == "ALREADY DONE":
             t0 = 0
-        elif c.get("from_b") is not None:      # the spot first looked unusual mid-run (learnt from the good runs)
-            t0 = int(np.clip(c["from_b"], 0, nb - 1))
         else:
-            t0 = min(nb - 1, settled_at(fb[sb:eb], c["box"]))
+            t_settle = min(nb - 1, settled_at(fb[sb:eb], c["box"])) if c.get("box") else 0
+            if c.get("from_b") is not None:
+                t_cand = int(np.clip(c["from_b"], 0, nb - 1))
+                # Never draw an outcome box before the object/change has actually arrived & settled in `box`
+                t0 = max(t_cand, t_settle) if c["kind"] in settle_kinds else t_cand
+            else:
+                t0 = t_settle
         frac = t0 / max(nb - 1, 1)
         when = "" if (c.get("from_b") is not None or c["kind"] == "ALREADY DONE") else f" (from B {(t0 + sb) / fps:.1f} s)"
         box = None if c["kind"] in ("WRONG LAYOUT", "ALREADY DONE") else c["box"]
         items.append(dict(kind=c["kind"], box=box, score=c.get("score", 0.0), info=False,
                           detail=f"{c['text']}{when} [{c['evidence']}]", track=c.get("track"),
-                          a=[int(frac * (na - 1)), na - 1], b=[t0, nb - 1]))
+                          track_f=c.get("track_f"), a=[int(frac * (na - 1)), na - 1], b=[t0, nb - 1]))
     res["spatial_items"] = list(res.get("spatial_items") or []) + items
     verdict = "FAIL" if any(c["kind"] in END_KINDS for c in claims) else "PASS"
     R.write_html(res, fa, fb, str(out), f"{ref} ({ref_note or 'taught good run that started most like B'})", run,

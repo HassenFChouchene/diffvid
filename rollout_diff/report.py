@@ -129,6 +129,20 @@ def _steps(it, path, sa=0, sb=0):
     return [s[0], s[-1]]
 
 
+def _track_steps(it, path, sb=0):
+    """Map each frame index in `it["track_f"]` to its aligned path step so trajectories grow live with playback."""
+    tr, tf = it.get("track"), it.get("track_f")
+    if not tr or not tf or len(tr) != len(tf) or not path:
+        return None
+    n_p = len(path)
+    out = []
+    for f in tf:
+        bf = max(0, int(f) - sb)
+        s = next((k for k, (_, j) in enumerate(path) if j >= bf), n_p - 1)
+        out.append(int(s))
+    return out
+
+
 def _jpegs(frames, width=320):
     out = []
     for f in frames:
@@ -165,6 +179,7 @@ def write_html(res, fa, fb, out, name_a, name_b, min_s=1.0, floor_items=None, fl
             box=it.get("box"),
             label=it.get("object_name") or it["kind"],
             track=it.get("track"),
+            track_steps=_track_steps(it, res["path"], sb),
             missing=("not placed" in it["text"] or "removed / missing" in it["text"]),
             info=bool(it.get("info", False)),
         ) for it in shown],
@@ -421,20 +436,29 @@ function drawOverlay(cvs, img, s, mode) {
       ctx.restore();
     }
   }
-  function drawTrackLine(tr) {
+  function drawTrackLine(tr, trSteps, curS) {
     if (!tr || tr.length < 2 || cvs !== ob) return;
+    let pts = tr;
+    if (trSteps && trSteps.length === tr.length && curS !== null && curS !== undefined) {
+      pts = [];
+      for (let i = 0; i < tr.length; i++) {
+        if (trSteps[i] <= curS) pts.push(tr[i]);
+      }
+      if (pts.length < 2) return;
+    }
     ctx.save();
     ctx.strokeStyle = "#facc15";
     ctx.fillStyle = "#facc15";
     ctx.lineWidth = Math.max(2.5, w / 110);
     ctx.lineCap = "round"; ctx.lineJoin = "round";
     ctx.beginPath();
-    tr.forEach(([tx, ty], i) => { if (i === 0) ctx.moveTo(tx * w, ty * h); else ctx.lineTo(tx * w, ty * h); });
+    pts.forEach(([tx, ty], i) => { if (i === 0) ctx.moveTo(tx * w, ty * h); else ctx.lineTo(tx * w, ty * h); });
     ctx.stroke();
-    const [sx, sy] = tr[0], [ex, ey] = tr[tr.length - 1];
+    const [sx, sy] = pts[0], [ex, ey] = pts[pts.length - 1];
     ctx.fillStyle = "#22c55e";
     ctx.beginPath(); ctx.arc(sx * w, sy * h, Math.max(3.5, w / 78), 0, Math.PI * 2); ctx.fill();
-    const [px, py] = tr[tr.length - 2];
+    let [px, py] = pts[pts.length - 2];
+    if (Math.abs(ex - px) + Math.abs(ey - py) < 1e-4 && pts.length >= 3) [px, py] = pts[pts.length - 3];
     const ang = Math.atan2((ey - py) * h, (ex - px) * w), hl = Math.max(8, w / 34);
     ctx.fillStyle = "#facc15";
     ctx.beginPath();
@@ -446,14 +470,21 @@ function drawOverlay(cvs, img, s, mode) {
   }
   if (pinnedBox) {
     drawBoxWithTag(pinnedBox, pinnedColor, pinnedLabel, pinnedMissing);
-    if (pinnedTrack) drawTrackLine(pinnedTrack);
+    if (pinnedTrack) drawTrackLine(pinnedTrack, null, null);
   } else {
-    // Show ALL active outcome boxes and motion trajectories simultaneously!
+    // 1) Progressive yellow motion trails grow strictly behind the moving object up to current step `s`
+    D.items.forEach(it => {
+      if (it.info || !it.track) return;
+      const tStart = (it.track_steps && it.track_steps.length) ? it.track_steps[0] : it.steps[0];
+      if (tStart <= s && s <= it.steps[1]) {
+        drawTrackLine(it.track, it.track_steps || null, s);
+      }
+    });
+    // 2) Outcome boxes appear ONLY once the object/change has actually settled/dropped (`s >= it.steps[0]`)
     const actives = D.items.filter(it => !it.info && it.box && it.steps[0] <= s && s <= it.steps[1]);
     if (actives.length) {
       actives.forEach(it => {
         drawBoxWithTag(it.box, it.color, it.label || it.kind, Boolean(it.missing));
-        if (it.track) drawTrackLine(it.track);
       });
     } else {
       const live = D.items.find(it => !it.info && BOXED.has(it.kind) && it.steps[0] <= s && s <= it.steps[1]);

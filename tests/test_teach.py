@@ -356,3 +356,43 @@ def test_wrong_target_never_fires_on_negative_margin_and_layout_floor_tolerates_
     # Actual swap (OBJ_B placed in region 1, OBJ_A in region 2 -> positive margin!) -> WRONG TARGET fires!
     cl_swap = T.check(model, mk(OBJ_B, OBJ_A))
     assert any(c["kind"] == "WRONG TARGET" for c in cl_swap)
+
+
+def test_video_report_waits_for_settled_box_and_maps_progressive_track_steps(tmp_path):
+    """Outcome boxes must never appear before the object arrives/settles in the box, and SAM 2.1
+    trajectories must emit per-point `track_steps` so the yellow line grows strictly behind the object."""
+    import json, re
+
+    n, h, w = 40, 64, 80
+    fa = np.full((n, h, w, 3), 185, np.uint8)
+    fb = np.full((n, h, w, 3), 185, np.uint8)
+    # Red cube starts at top-left (frames 0..11), slides across frames 12..27, settles at bottom-right (28..39)
+    for k in range(n):
+        if k < 12:
+            cx, cy = 14, 14
+        elif k < 28:
+            t = (k - 12) / 16.0
+            cx, cy = int(round(14 + 46 * t)), int(round(14 + 34 * t))
+        else:
+            cx, cy = 60, 48
+        fb[k, cy - 6:cy + 6, cx - 6:cx + 6] = (210, 30, 30)
+
+    res = dict(fps=10, trim_a=(0, n), trim_b=(0, n), len_a=n, len_b=n, fp="global",
+               path=[(k, k) for k in range(n)], items=[])
+    claims = [
+        dict(kind="NOT PLACED", box=[0.65, 0.62, 0.85, 0.88], score=0.4, from_b=10,
+             text="the red thing from top-left ends bottom-right", evidence="0.40 away",
+             track=[[0.18, 0.22], [0.40, 0.42], [0.60, 0.60], [0.75, 0.75]],
+             track_f=[12, 18, 23, 28]),
+        dict(kind="STILL HELD", box=[0.65, 0.62, 0.85, 0.88], score=0.5, from_b=5,
+             text="still held at end", evidence="no good run ends holding it"),
+    ]
+    out = tmp_path / "rep.html"
+    T.write_video_report(dict(meta=dict(n_runs=5)), "good.mp4", "bad.mp4", fa, fb, claims, out, fps=10, res=res)
+    D = json.loads(re.search(r"const D = (\{.*?\});\n", out.read_text(encoding="utf-8"), re.S).group(1))
+    by_k = {it["kind"]: it for it in D["items"]}
+    # NOT PLACED box must wait until the cube actually lands & settles (~frame 27-28), NOT frame 10!
+    assert by_k["NOT PLACED"]["steps"][0] >= 26, f"box drew too early: {by_k['NOT PLACED']['steps']}"
+    assert by_k["NOT PLACED"]["track_steps"] == [12, 18, 23, 28]
+    # STILL HELD only shows in the final 2 seconds (frames >= 19), NOT at frame 5!
+    assert by_k["STILL HELD"]["steps"][0] >= 19, f"STILL HELD drew too early: {by_k['STILL HELD']['steps']}"

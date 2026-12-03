@@ -460,13 +460,26 @@ def run_log(frames, s, arm_end=None, fps=10, tracker="sam2"):
             end_area = float(tr[seen[-1]][1]) if seen else float(a0)
             area_ratio = round(end_area / max(a0, 1.0), 3)
             ef = _feat(s["E"], m_end) if (m_end is not None and m_end.any() and not lost) else _cell(s["E"], ctr(end))
+            # Arrival frame: first tracked frame where the object reaches its final spot `end` and stays there
+            end_c, end_sz = ctr(end), max(size(end), 0.03)
+            away = [k for k in seen if dist(ctr(tr[k][0]), end_c) > 0.5 * end_sz]
+            if lost:
+                f_arrive = int(idx[seen[-1]]) if seen else None
+            elif away:
+                after = [k for k in seen if k > away[-1]]
+                f_arrive = int(idx[after[0]]) if after else (int(idx[seen[-1]]) if seen else None)
+            else:
+                f_arrive = int(idx[moved[0]]) if moved else None
+            path_pts = [list(ctr(b0))] + [list(ctr(tr[k][0])) for k in seen if k >= k0]
+            path_f = [int(idx[k0])] + [int(idx[k]) for k in seen if k >= k0]
             objs.append(dict(src="fwd", feat=_feat(s["S"], m), end_feat=ef, colour=T.colour(s["start_img"], b0), b0=b0,
-                             moved=bool(moved), f_move=idx[moved[0]] if moved else None, end=end, lost=lost,
-                             f_lost=idx[seen[-1]] if lost else None, held=(not lost) and acov >= HELD_COVER,
+                             moved=bool(moved), f_move=idx[moved[0]] if moved else None, f_arrive=f_arrive,
+                             end=end, lost=lost, f_lost=idx[seen[-1]] if lost else None,
+                             held=(not lost) and acov >= HELD_COVER,
                              arm_cover=round(acov, 3), area_ratio=area_ratio, shape=sh,
                              elong=_mask_elong(m_end if not lost else None, sh),
                              score=round(float(sc), 3), track_len=len(seen),
-                             path=[list(ctr(b0))] + [list(ctr(tr[k][0])) for k in seen if k >= k0]))
+                             path=path_pts, path_f=path_f))
     # backward: new things at the end that are not a forward object's end and not the robot
     k, _, st, cen = cv2.connectedComponentsWithStats(cv2.morphologyEx(differ.astype(np.uint8), cv2.MORPH_OPEN,
                                                                       np.ones((2, 2), np.uint8)), 8)
@@ -498,13 +511,16 @@ def run_log(frames, s, arm_end=None, fps=10, tracker="sam2"):
             f_arrive = n - 1 - idx_r[j - 1] if j > 0 else n - 1
             if f_arrive / fps <= ARRIVE_MIN or (n - 1 - f_arrive) / fps < ARRIVE_MIN:
                 continue          # first second: there from the start; last second: not told apart from the robot
-            before = [list(ctr(tr[i][0])) for i in range(j, min(len(tr), j + tail_steps)) if ok(*tr[i])]
+            before_idx = [i for i in range(j, min(len(tr), j + tail_steps)) if ok(*tr[i])]
+            before = [list(ctr(tr[i][0])) for i in before_idx]
+            before_f = [int(n - 1 - idx_r[i]) for i in before_idx]
             sh = _shape(bE, h, w)
             objs.append(dict(src="back", feat=_feat(s["E"], m), end_feat=_feat(s["E"], m),
                              colour=T.colour(s["end_img"], bE), b0=None, moved=True,
-                             f_move=f_arrive, end=bE, lost=False, f_lost=None, held=False, arm_cover=0.0,
+                             f_move=f_arrive, f_arrive=f_arrive, end=bE, lost=False, f_lost=None, held=False, arm_cover=0.0,
                              shape=sh, elong=_mask_elong(m, sh), score=round(float(sc), 3),
-                             track_len=j + len(before), path=before[::-1] + [list(ctr(bE))]))
+                             track_len=j + len(before), path=before[::-1] + [list(ctr(bE))],
+                             path_f=before_f[::-1] + [int(f_arrive)]))
     return dict(objects=objs, n=n, fps=fps, hw=[h, w], S=s["S"], valid=s["valid_s"], E=s["E"], tracker=tracker)
 
 
@@ -732,7 +748,7 @@ def check_objects(taught, log, zones=None, zone_failed=None):
 
     def add(kind, o, box, text, ev, f=None, ctype="failure"):
         claims.append(dict(kind=kind, box=[round(v, 3) for v in box], text=text, evidence=ev, type=ctype, frame=f,
-                           track=o.get("path") if o else None))
+                           track=o.get("path") if o else None, track_f=o.get("path_f") if o else None))
 
     all_end_boxes = [o["end"] for o in log["objects"] if not o["lost"]]
     switched = {id(o) for o in objs if _is_id_switch(o, objs)}
@@ -794,7 +810,7 @@ def check_objects(taught, log, zones=None, zone_failed=None):
                 continue
             if not in_passing_roi and d > p["bar"]:
                 add("STILL HELD", o, o["end"], f"{name} is still in the gripper at the end",
-                    "no good run ends holding it", o["f_move"])
+                    "no good run ends holding it")
                 continue
 
         # Placement check: free ROI landing counts as placed; external DROPPED requires a smooth high-conf track
@@ -817,25 +833,26 @@ def check_objects(taught, log, zones=None, zone_failed=None):
                         f"last seen {d:.2f} away while region {z_id + 1} failed end-state check", o["f_lost"])
                 continue
             landed_z = _zone_of(o["end"], zones, dilate=0) if has_zones else None
+            f_end = o.get("f_arrive")
             if landed_z is not None and z_id is not None and landed_z != z_id:
                 add("WRONG TARGET", o, o["end"],
                     f"{name} was placed in region {landed_z + 1} ({T.where(o['end'])}), not region {z_id + 1}",
-                    f"{d:.2f} away; good runs within {p['bar']:.2f} (leave-one-out)", o["f_move"])
+                    f"{d:.2f} away; good runs within {p['bar']:.2f} (leave-one-out)", f_end)
                 continue
             fail_bar = float(p.get("fail_bar", SHIFT_MULT * p["bar"]))
             if (near_roi and p["rel"] is None and z_id not in z_fail) or (p["rel"] is None and d <= fail_bar):
                 add("SLIGHT SHIFT", o, o["end"], f"{name} ends slightly off target ({T.where(o['end'])}), "
                     f"close to {where_ok}", f"{d:.2f} away (bar {p['bar']:.2f}, fail bar {fail_bar:.2f})",
-                    o["f_move"], ctype="difference")
+                    f_end, ctype="difference")
                 continue
             add("NOT PLACED", o, o["end"], f"{name} ends {T.where(o['end'])}, not {where_ok}",
-                f"{d:.2f} away; good runs within {p['bar']:.2f} (leave-one-out)", o["f_move"])
+                f"{d:.2f} away; good runs within {p['bar']:.2f} (leave-one-out)", f_end)
             continue
 
         if p["rel"] == "anchor" and look < p.get("end_bar", -1.0):
             add("NOT PLACED", o, o["end"], f"{name} ends right next to the thing it belongs in or on, but not in or "
                 f"on it: at the end that place does not look as in the good runs",
-                f"end look {look:.2f}; good runs at least {p['end_bar']:.2f} (leave-one-out)", o["f_move"])
+                f"end look {look:.2f}; good runs at least {p['end_bar']:.2f} (leave-one-out)", o.get("f_arrive"))
             continue
 
         # Smart pose check: suppress on occluded objects / passing busy ROIs; use rotation-invariant elong + DINO
@@ -861,11 +878,11 @@ def check_objects(taught, log, zones=None, zone_failed=None):
             add("WRONG POSE", o, o["end"], f"{name} ends in the right place but its pose is unlike the good runs' "
                 f"(lying instead of standing, or the other way round)",
                 f"box h/w {sh:.2f} (good {lo:.2f}-{hi:.2f}), elong {el:.2f} (good {e_lo:.2f}-{e_hi:.2f})",
-                o["f_move"])
+                o.get("f_arrive"))
         elif el_ratio >= ELONG_DIFF_TOL or (flipped and end_look_ok):
             add("POSE DIFF", o, o["end"], f"{name} ends at a slightly different angle or view than the good runs",
                 f"box h/w {sh:.2f} (good {lo:.2f}-{hi:.2f}), elong {el:.2f} (good {e_lo:.2f}-{e_hi:.2f})",
-                o["f_move"], ctype="difference")
+                o.get("f_arrive"), ctype="difference")
 
     # Backward EXTRA objects: gate by confidence, persistence, border slivers, and passing ROI awareness
     for o in log["objects"]:
