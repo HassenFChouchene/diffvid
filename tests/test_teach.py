@@ -454,3 +454,89 @@ def test_cpu_only_warning_and_packaging_and_cli_help(monkeypatch, capsys):
     help_txt = capsys.readouterr().out
     for cmd in ("rollout-diff teach", "rollout-diff check", "rollout-diff batch", "rollout-diff calibrate"):
         assert cmd in help_txt
+
+
+def test_v11_consensus_workspace_ignores_saturated_reach_and_offtable_glare():
+    """v1.1: a single noisy demo with a saturated whole-frame reach blob must not blow up workspace to 100%,
+    and off-workspace background changes must not trigger UNEXPECTED false FAILs."""
+    # 4 good runs where task happens in the middle-left; run #0 has a saturated reach blob (95% of frame)
+    goods = []
+    for k in range(4):
+        r = run([(APPLE, (12, 12))], [(APPLE, (20, 12))])
+        reach = np.zeros((G, G), bool)
+        if k == 0:
+            reach[:, :] = True                          # saturated whole-frame motion misfire
+        else:
+            reach[10:28, 10:22] = True                  # true robot reach envelope
+        r["reach"] = reach
+        goods.append(r)
+    model = T.teach(goods, log=None)
+    ws = model["workspace"].astype(bool)
+    assert float(ws.mean()) < 0.65, f"workspace blew up to {ws.mean():.2f}"
+
+    # Eval run succeeds on task, but has an off-workspace background wall change in the top-right corner (0..5, 26..32)
+    ev = run([(APPLE, (12, 12))], [(APPLE, (20, 12)), (CORN, (1, 27))])
+    ev["reach"] = goods[1]["reach"].copy()
+    claims = T.check(model, ev)
+    assert not any(c["kind"] == "UNEXPECTED" for c in claims), f"off-workspace glare caused false UNEXPECTED: {claims}"
+
+
+def test_v11b_task_object_gate_ignores_static_lamp_but_catches_leftover_and_dropped():
+    """v1.1b: an unchanged non-flat background fixture (turned-off room lamp) inside workspace is ignored,
+    while both a leftover task object (unchanged) and a newly dropped foreign object (changed) still FAIL."""
+    rng6 = np.random.default_rng(23)
+    u = lambda: unit(rng6.normal(size=D))
+    DESK, LAMP_ON, LAMP_OFF, LEGO, DROPPED = u(), u(), u(), u(), u()
+    ones = np.ones((G, G), bool)
+
+    def mk(start_rc=(16, 10), lamp_off=False, leftover=False, dropped=False):
+        S = np.tile(DESK, (G, G, 1)).astype(np.float32)
+        E = np.tile(DESK, (G, G, 1)).astype(np.float32)
+        # Non-flat background lamp fixture in top-right [2:8, 22:28] (inside workspace reach)
+        S[2:8, 22:28] = LAMP_OFF if lamp_off else LAMP_ON
+        E[2:8, 22:28] = LAMP_OFF if lamp_off else LAMP_ON
+        # Task object: orange LEGO picked up from varying table spots and placed in bin [24:28, 4:8]
+        sr, sc = start_rc
+        S[sr:sr + 4, sc:sc + 4] = LEGO
+        if leftover:
+            E[sr:sr + 4, sc:sc + 4] = LEGO
+        else:
+            E[24:28, 4:8] = LEGO
+        if dropped:
+            E[12:16, 18:22] = DROPPED
+        # High-contrast textured lamp corner (not flat), flat grey desk elsewhere
+        img_s = np.full((64, 64, 3), (180, 180, 180), np.uint8)
+        img_s[4:16:2, 44:56] = (250, 250, 250)
+        img_s[5:16:2, 44:56] = (20, 20, 20)
+        img_s[sr * 2:(sr + 4) * 2, sc * 2:(sc + 4) * 2] = (230, 110, 20)   # orange Lego at start
+        img_e = np.full((64, 64, 3), (180, 180, 180), np.uint8)
+        img_e[4:16:2, 44:56] = (250, 250, 250)
+        img_e[5:16:2, 44:56] = (20, 20, 20)
+        if leftover:
+            img_e[sr * 2:(sr + 4) * 2, sc * 2:(sc + 4) * 2] = (230, 110, 20)
+        else:
+            img_e[48:56, 8:16] = (230, 110, 20)
+        if dropped:
+            img_e[24:32, 36:44] = (30, 90, 220)
+        if lamp_off:
+            img_s[4:16, 44:56] = (40, 40, 40)
+            img_e[4:16, 44:56] = (40, 40, 40)
+        ch = (1.0 - (S * E).sum(-1)).astype(np.float32)
+        return dict(S=S, E=E, valid_s=ones, valid_e=ones, change=ch, reach=ones, start_img=img_s, end_img=img_e)
+
+    model = T.teach([mk(rc) for rc in ((14, 10), (16, 14), (12, 16), (18, 12))], log=None)
+    assert "task_obj_bank" in model and len(model["task_obj_bank"]) > 0
+
+    # 1) Lamp turned off at start+end, all Legos cleared -> PASS (0 UNEXPECTED)
+    cl_lamp = T.check(model, mk((14, 12), lamp_off=True))
+    assert not any(c["kind"] == "UNEXPECTED" for c in cl_lamp), f"turned-off lamp falsely flagged: {cl_lamp}"
+
+    # 2) Lamp turned off AND leftover Lego never picked up -> FAIL (UNEXPECTED on Lego)
+    cl_left = T.check(model, mk((14, 12), lamp_off=True, leftover=True))
+    assert any(c["kind"] == "UNEXPECTED" for c in cl_left), f"leftover Lego missed: {cl_left}"
+
+    # 3) Lamp turned off AND foreign object dropped during run -> FAIL (UNEXPECTED on dropped item)
+    cl_drop = T.check(model, mk((14, 12), lamp_off=True, dropped=True))
+    assert any(c["kind"] == "UNEXPECTED" for c in cl_drop), f"dropped foreign object missed: {cl_drop}"
+
+

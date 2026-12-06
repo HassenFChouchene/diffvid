@@ -53,10 +53,10 @@ VANISH = False       # (off: +15 false claims, 7/22 good runs flagged) something
 SPOT_TOL = 1         # one cell of slack for places inside a zone (finer than WIN: placement inside a zone is precise)
 DEPTH = False        # (off: flagged 16/22 good runs) Depth Anything V2 Small (Apache-2.0) on the start/end pictures as a second channel
 DEPTH_MULT = 1.1     # depth bar = worst held-out good run x 1.1 (the convention calibrate uses for timing)
-LAYOUT_STRONG = 1.35 # strong 4x4 spatial rearrangement ratio that triggers WRONG LAYOUT on its own
-CONTENT_STRONG = 1.25 # strong order-invariant (k=1) content shift ratio that triggers WRONG LAYOUT on its own
+LAYOUT_STRONG = 1.45 # strong 4x4 spatial rearrangement ratio that triggers WRONG LAYOUT on its own
+CONTENT_STRONG = 1.45 # strong order-invariant (k=1) content shift ratio that triggers WRONG LAYOUT on its own
 LAYOUT_FLOOR = 0.035 # minimum 4x4 cosine bar (prevents 97%+ identical rigid placements firing WRONG LAYOUT)
-CONTENT_FLOOR = 0.020 # minimum 1x1 cosine bar (prevents 98%+ identical content firing WRONG LAYOUT)
+CONTENT_FLOOR = 0.035 # minimum 1x1 cosine bar (prevents 96.5%+ identical content firing WRONG LAYOUT)
 ZONE_VIS_MIN = 0.65  # minimum unoccluded share of a region required before flagging INCOMPLETE
 SELF_BG = True       # within-frame self-background check under cross-session lighting shifts (off when lighting matches)
 SELF_BG_K = 8        # distant static background anchors used per cell
@@ -66,6 +66,8 @@ SELF_BG_LUMA = 15.0  # minimum static-background luminance shift (LAB L) to acti
 SELF_BG_MAT = 24.0   # max teach material distance (chroma + texture + mild L) to treat a cell as background-like
 SELF_BG_CHK = 32.0   # max same-frame full LAB+texture distance to confirm a cell matches this run's own background
 SELF_BG_FLAT = 12.0  # max local std_L and edge gradient for flat background surfaces (excludes textured/3D objects)
+TASK_OBJ_SIM = 0.65  # min DINOv2 component-mean cosine to demo moved task-object patches for unchanged spots
+TASK_OBJ_MAX = 256   # max task-object patch descriptors stored in .teach model
 
 
 # ---------------------------------------------------------------- one run -> robot-free state
@@ -382,16 +384,57 @@ def teach(states, runs=(), task="", log=print):
             nov += [int(c.sum()) for c in _components(arr[r] & ~(cv2.dilate(others.any(0).astype(np.uint8), tk) > 0), 1)]
             mis += [int(c.sum()) for c in _components(others.all(0) & ~(cv2.dilate(arr[r].astype(np.uint8), tk) > 0), 1)]
         spots, spot_meta = dict(arr_bank=arr), dict(spot_novel_max=max(nov), spot_missing_max=max(mis))
-    # Workspace: where the arm reaches or things change in good runs (+-WIN). Chairs, shelves and people in the
+    # Workspace: where the arm reaches or things change in good runs. Chairs, shelves and people in the
     # background are outside it, so nothing is reported there.
-    seen = changed.any(0) | np.any([s.get("reach", np.zeros((G, G), bool)) for s in states], axis=0)
-    k5 = np.ones((2 * WIN + 1, 2 * WIN + 1), np.uint8)
-    workspace = (cv2.dilate(seen.astype(np.uint8), k5) > 0) if seen.any() else np.ones((G, G), bool)
+    # Require consensus (>=2 runs when n>=3) and ignore saturated whole-frame reach blobs (>72% of frame)
+    # so a single noisy background flicker or camera shake never blows up workspace to 100%.
+    changed_ws = (changed.sum(0) >= 2) if n >= 3 else changed.any(0)
+    reaches = [s.get("reach", np.zeros((G, G), bool)).astype(bool) for s in states]
+    loc_reaches = [r for r in reaches if 0.01 < float(r.mean()) <= 0.72]
+    if len(loc_reaches) >= 3:
+        reach_ws = np.stack(loc_reaches).sum(0) >= 2
+    elif loc_reaches:
+        reach_ws = np.any(loc_reaches, axis=0)
+    elif reaches and all(float(r.mean()) > 0.98 for r in reaches):
+        reach_ws = np.ones((G, G), bool)
+    else:
+        reach_ws = np.zeros((G, G), bool)
+    seen = changed_ws | reach_ws
+    if not seen.any():
+        seen = changed.any(0) | np.any(reaches, axis=0)
+    k_ws = np.ones((3, 3), np.uint8) if float(seen.mean()) >= 0.25 else np.ones((2 * WIN + 1, 2 * WIN + 1), np.uint8)
+    workspace = (cv2.dilate(seen.astype(np.uint8), k_ws) > 0) if seen.any() else np.ones((G, G), bool)
     objs = [(z, v, r) for r, s in enumerate(states) for z, _, v in _objects(s, zones)]
     D = states[0]["E"].shape[-1]
     obj_desc = np.stack([v for _, v, _ in objs]) if objs else np.zeros((0, D), np.float32)
     obj_zone = np.array([z for z, _, _ in objs], int)
     obj_run = np.array([r for _, _, r in objs], int)
+
+    # Demo task-object patch bank: patches that actually moved (start->end changed) in good runs.
+    # Used at check time to distinguish leftover task objects from static background/lighting shifts.
+    tobj_list = []
+    for r, s in enumerate(states):
+        cm = changed[r]
+        if not cm.any():
+            continue
+        if zone_any.any():
+            src_m = cm & ~near_zone
+            dst_m = cm & zone_any
+            if src_m.any():
+                tobj_list.append(s["S"][src_m])
+            if dst_m.any():
+                tobj_list.append(s["E"][dst_m])
+        else:
+            tobj_list.append(s["S"][cm])
+            tobj_list.append(s["E"][cm])
+    if tobj_list:
+        tb = np.concatenate(tobj_list, axis=0).astype(np.float32)
+        if len(tb) > TASK_OBJ_MAX:
+            tb = tb[np.linspace(0, len(tb) - 1, TASK_OBJ_MAX, dtype=int)]
+        tb /= np.maximum(np.linalg.norm(tb, axis=-1, keepdims=True), 1e-8)
+        task_obj_bank = tb.astype(np.float16)
+    else:
+        task_obj_bank = np.zeros((0, D), np.float16)
 
     # Leave-one-out: how far each good run's end state is from the other good runs, per place.
     E_bank, Ve_bank = [s["E"] for s in states], [s["valid_e"] for s in states]
@@ -485,7 +528,7 @@ def teach(states, runs=(), task="", log=print):
     self_bg = _learn_self_bg(states, zones, changed)
     return dict(meta=meta, E_bank=np.stack(E_bank).astype(np.float16), Ve_bank=np.stack(Ve_bank),
                 zones=np.stack(zones) if zones else np.zeros((0, G, G), bool), obj_desc=obj_desc.astype(np.float16),
-                obj_zone=obj_zone, left_thr=left_thr, left_thr_raw=left_thr_raw, workspace=workspace, S_small=np.stack([_pool(s["S"]) for s in states]).astype(np.float16),
+                obj_zone=obj_zone, task_obj_bank=task_obj_bank, left_thr=left_thr, left_thr_raw=left_thr_raw, workspace=workspace, S_small=np.stack([_pool(s["S"]) for s in states]).astype(np.float16),
                 preview=states[0]["end_img"], **fine, **depth, **spots, **look, **self_bg)
 
 
@@ -647,9 +690,92 @@ def load(path):
     return m
 
 
+def _align_eval_to_demo(model, s, min_shift_px: float = 3.0):
+    """Brightness-invariant ECC affine alignment from eval state `s` into `model['preview']`'s camera frame.
+
+    Compensates for a bumped tripod / small camera shift between recording demos and running eval.
+    Uses OpenCV Enhanced Correlation Coefficient (NCC) so it works on smooth tables and under lighting changes.
+    No-op when the camera did not move (<= `min_shift_px`) or when NCC does not genuinely improve.
+    """
+    ref = model.get("preview")
+    end_img = s.get("end_img")
+    start_img = s.get("start_img")
+    if ref is None or end_img is None or start_img is None:
+        return s
+    if ref.shape[:2] != end_img.shape[:2] or ref.ndim != 3:
+        return s
+    h, w = ref.shape[:2]
+    if h < 48 or w < 48:
+        return s
+    g_ref = cv2.resize(cv2.cvtColor(ref, cv2.COLOR_RGB2GRAY), (w // 2, h // 2)).astype(np.float32)
+    g_end = cv2.resize(cv2.cvtColor(end_img, cv2.COLOR_RGB2GRAY), (w // 2, h // 2)).astype(np.float32)
+    r0, e0 = g_ref - float(g_ref.mean()), g_end - float(g_end.mean())
+    denom = float(np.linalg.norm(r0) * np.linalg.norm(e0))
+    if denom < 1e-6:
+        return s
+    cc0 = float((r0 * e0).sum() / denom)
+
+    W_mat = np.eye(2, 3, dtype=np.float32)
+    crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 80, 1e-4)
+    try:
+        cc1, W_mat = cv2.findTransformECC(g_ref, g_end, W_mat, cv2.MOTION_EUCLIDEAN, crit)
+    except cv2.error:
+        return s
+    if not np.isfinite(cc1) or cc1 < cc0 + 0.02:
+        return s
+
+    W_full = W_mat.copy()
+    W_full[:, 2] *= 2.0
+    H3 = np.vstack([W_full, [0.0, 0.0, 1.0]]).astype(np.float64)
+    try:
+        H = np.linalg.inv(H3)
+    except np.linalg.LinAlgError:
+        return s
+
+    corners = np.float32([[0, 0], [w, 0], [w, h], [0, h]]).reshape(-1, 1, 2)
+    warped_c = cv2.perspectiveTransform(corners, H).reshape(4, 2)
+    if not cv2.isContourConvex(warped_c.astype(np.float32)):
+        return s
+    area_ratio = float(cv2.contourArea(warped_c.astype(np.float32))) / float(w * h)
+    if not (0.75 <= area_ratio <= 1.35):
+        return s
+    disp = float(np.hypot(*(warped_c - corners.reshape(4, 2)).T).mean())
+    if disp < min_shift_px or disp > 0.22 * max(h, w):
+        return s
+
+    fov = cv2.warpPerspective(np.full((h, w), 255, np.uint8), H, (w, h), flags=cv2.INTER_NEAREST) > 127
+    fov = cv2.erode(fov.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    if int(fov.sum()) < 200:
+        return s
+
+    # Apply warp to start_img, end_img, validity masks, and re-extract 32x32 features
+    start_w = cv2.warpPerspective(start_img, H, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    end_w = cv2.warpPerspective(end_img, H, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    fov_g = _grid(fov)
+    def _warp_grid(gm):
+        up = cv2.resize(gm.astype(np.uint8) * 255, (w, h), interpolation=cv2.INTER_NEAREST)
+        wp = cv2.warpPerspective(up, H, (w, h), flags=cv2.INTER_NEAREST) > 127
+        return _grid(wp) & fov_g
+
+    F0, F1 = patch_tokens_reg_layers([start_w, end_w], layers=OBJ_LAYERS)
+    out = dict(s)
+    out.update(
+        S=_fuse(F0), E=_fuse(F1),
+        valid_s=_warp_grid(s["valid_s"]), valid_e=_warp_grid(s["valid_e"]),
+        change=_pair_diff_32(None, None, F0, F1, rad=1),
+        start_img=start_w, end_img=end_w,
+        reach=_warp_grid(s["reach"]) if "reach" in s else np.zeros((G, G), bool),
+        aligned_shift_px=round(disp, 1),
+    )
+    if DEPTH and "D_e" in s:
+        out["D_s"], out["D_e"] = depth_maps([start_w, end_w])
+    return out
+
+
 # ---------------------------------------------------------------- check
 def check(model, s, small_parts=False):
     """A run's state -> list of claims (kind, text, box, evidence), checked against the taught good runs."""
+    s = _align_eval_to_demo(model, s)
     s = _apply_self_bg(model, s)
     meta, zones = model["meta"], model["zones"].astype(bool)
     E_bank = model["E_bank"].astype(np.float32)
@@ -660,6 +786,13 @@ def check(model, s, small_parts=False):
     ws = model["workspace"].astype(bool) if "workspace" in model else np.ones((G, G), bool)
 
     zone_any = np.any(zones, axis=0) if nz else np.zeros((G, G), bool)
+    # If an older .teach file has a saturated workspace (>90% of frame) and this eval has a localized
+    # robot reach or task change, restrict UNEXPECTED checks to the dilated active workspace envelope.
+    if float(ws.mean()) > 0.90:
+        r_eval = s.get("reach", np.zeros((G, G), bool)).astype(bool)
+        env = zone_any | (r_eval if 0.01 < float(r_eval.mean()) <= 0.72 else np.zeros((G, G), bool))
+        if env.any():
+            ws = ws & (cv2.dilate(env.astype(np.uint8), np.ones((2 * WIN + 1, 2 * WIN + 1), np.uint8)) > 0)
     near_zone = cv2.dilate(zone_any.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     short = []
     for z in range(nz):
@@ -729,18 +862,52 @@ def check(model, s, small_parts=False):
                    f"look {float(raw[c].max()):.2f} vs at most {float(model['left_thr_raw'][c].min()):.2f} in {n_good} "
                    f"good runs (leave-one-out)") for c in _components(
             (raw > model["left_thr_raw"]) & ve_cmp & ~near_zone & ~taken & ws, min_cells=SMALL_CELLS)]
+    task_obj_bank = model["task_obj_bank"].astype(np.float32) if "task_obj_bank" in model else None
+    has_task_bank = task_obj_bank is not None and len(task_obj_bank) > 0
     for comp, dm, dm0, bar, vs, img, evid in found:
         box, peak = _box(comp), float(dm[comp].max())
         seen0 = comp & vs
         from_start = bool(seen0.any()) and float(dm0[seen0].mean()) > float(bar[seen0].mean())
+        ch_grid = changed if comp.shape == changed.shape else (
+            cv2.resize(changed.astype(np.uint8), comp.shape[::-1], interpolation=cv2.INTER_NEAREST) > 0
+        )
+        changed_in_run = bool((ch_grid & comp).any())
+        unchanged_static = (not changed_in_run) and (from_start or bool(seen0.any()))
+        # Within-run change + demo task-object appearance gate:
+        # 1) Changed during the eval run (START != END) -> always flag (dropped / knocked-over object).
+        # 2) Unchanged during the eval run (START == END) -> only flag if it matches a demo task object
+        #    (leftover item never picked up) or sits on a flat bare surface where demos had no fixture.
+        if unchanged_static and has_task_bank:
+            feat_e = s["E"] if comp.shape == (G, G) else s.get("E_fine", s["E"])
+            c_mask = comp if comp.shape == feat_e.shape[:2] else (
+                cv2.resize(comp.astype(np.uint8), feat_e.shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
+            )
+            e_vecs = feat_e[c_mask].astype(np.float32)
+            if len(e_vecs):
+                e_mean = e_vecs.mean(0)
+                e_mean /= max(float(np.linalg.norm(e_mean)), 1e-8)
+                obj_sim = float((task_obj_bank @ e_mean).max())
+            else:
+                obj_sim = 0.0
+            if obj_sim < TASK_OBJ_SIM:
+                flat_demo = model.get("self_bg_flat")
+                on_flat_mat = False
+                if flat_demo is not None:
+                    fm = flat_demo.astype(bool)
+                    cm32 = comp if comp.shape == (G, G) else (
+                        cv2.resize(comp.astype(np.uint8), (G, G), interpolation=cv2.INTER_NEAREST) > 0
+                    )
+                    on_flat_mat = bool(cm32.any()) and float(fm[cm32].mean()) >= 0.6
+                if not on_flat_mat:
+                    continue
         what = f"{colour(img, box)} area"
         text = (f"{what} here ({where(box)}) at the end; already present at the start (unchanged)"
-                if from_start else f"{what} here ({where(box)}) at the end; changed or appeared during the run")
+                if (from_start or unchanged_static) else f"{what} here ({where(box)}) at the end; changed or appeared during the run")
         text += f"; differs from all {n_good} good runs at the end"
         if short:
             text += f", and {' and '.join(short)} changed much less than in good runs"
         claims.append(dict(kind="UNEXPECTED", text=text, box=box, score=round(peak, 3),
-                           since="start" if from_start else "end", evidence=evid))
+                           since="start" if (from_start or unchanged_static) else "end", evidence=evid))
     claims.sort(key=lambda c: c["kind"] != "UNEXPECTED")        # outside-region claims first, then task regions
     if meta.get("wrong_thr") is not None:
         w_thr = max(float(meta["wrong_thr"]), WRONG_MARGIN)
@@ -775,7 +942,7 @@ def check(model, s, small_parts=False):
                 dist1 = 1.0 - float(np.max(L1[:, z] @ zone_layout(s["E"], s["valid_e"], zones[z], k=1)))
                 bar1 = max(float(c_bars[z]), CONTENT_FLOOR)
                 r1 = dist1 / bar1
-                fired = (r4 > LAYOUT_STRONG) or (r4 > 1.0 and r1 > 1.0) or (r1 > CONTENT_STRONG)
+                fired = (r4 > LAYOUT_STRONG) or (r4 > 1.25 and r1 > 1.25) or (r1 > CONTENT_STRONG)
                 score = round(max(r4, r1), 3)
                 ev_str = (f"layout {dist:.3f} vs {bar:.3f} ({r4:.2f}x), "
                           f"content {dist1:.3f} vs {bar1:.3f} ({r1:.2f}x)")

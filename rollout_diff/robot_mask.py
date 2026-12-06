@@ -148,7 +148,7 @@ def estimate_robot_cover(frames, grid=16, log=None, return_keyframes=False):
     gd_proc, gd_mod = _gdino()
     s2_proc, s2_mod = _sam2()
     use_amp = gd_mod.device.type == "cuda"
-    prompt = "robot arm. robotic gripper."
+    prompt = "robot arm. robotic gripper. person. human hand."
 
     # Single batched Grounding DINO forward pass across all keyframes
     inp = gd_proc(
