@@ -752,6 +752,9 @@ def _align_eval_to_demo(model, s, min_shift_px: float = 3.0):
     start_w = cv2.warpPerspective(start_img, H, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     end_w = cv2.warpPerspective(end_img, H, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     fov_g = _grid(fov)
+    # Erode 1 grid cell inward from warp-padded edges (BORDER_REPLICATE keeps unpadded frame borders intact)
+    # so BORDER_REPLICATE warp streaks never bleed into DINOv2 patches or 3x3 smoothing.
+    fov_g = cv2.erode(fov_g.astype(np.uint8), np.ones((3, 3), np.uint8), borderType=cv2.BORDER_REPLICATE) > 0
     def _warp_grid(gm):
         up = cv2.resize(gm.astype(np.uint8) * 255, (w, h), interpolation=cv2.INTER_NEAREST)
         wp = cv2.warpPerspective(up, H, (w, h), flags=cv2.INTER_NEAREST) > 127
@@ -765,6 +768,7 @@ def _align_eval_to_demo(model, s, min_shift_px: float = 3.0):
         change=_pair_diff_32(None, None, F0, F1, rad=1),
         start_img=start_w, end_img=end_w,
         reach=_warp_grid(s["reach"]) if "reach" in s else np.zeros((G, G), bool),
+        fov_g=fov_g,
         aligned_shift_px=round(disp, 1),
     )
     if DEPTH and "D_e" in s:
@@ -935,6 +939,9 @@ def check(model, s, small_parts=False):
         L1 = model["zone_contents"].astype(np.float32) if "zone_contents" in model else None
         c_bars = meta.get("zone_content_bar")
         for z in range(nz):
+            vis_e = float((s["valid_e"] & zones[z]).sum()) / max(int(zones[z].sum()), 1)
+            if vis_e < ZONE_VIS_MIN:
+                continue                                 # arm occludes this region at end; avoid all-zero layout vector
             dist = 1.0 - float(np.max(L[:, z] @ zone_layout(s["E"], s["valid_e"], zones[z], k=4)))
             bar = max(float(meta["zone_look_bar"][z]), LAYOUT_FLOOR)
             r4 = dist / bar
@@ -1015,6 +1022,27 @@ def check(model, s, small_parts=False):
                     text=f"region {info['id']} ({info['where']}) was already in the goal state at the start and matches good runs at the end",
                     evidence=f"{c['fill']} changed cells (good runs {c['lo']}-{c['hi']}); start matched taught end {d_eg:.2f} vs taught start {d_sg:.2f}",
                 )
+    # Stuck-arm end-state check: if the robot arm ends obstructing a large swath of the visible workspace
+    # that was clear in good runs (e.g. stalled over a target object), flag INCOMPLETE.
+    if s.get("arm_end") is not None and not any(c["kind"] in ("INCOMPLETE", "UNEXPECTED") for c in claims):
+        in_fov = s.get("fov_g", np.ones((G, G), bool)).astype(bool)
+        vb = model["Ve_bank"].astype(bool)
+        ws_full = model["workspace"].astype(bool) if "workspace" in model else np.ones((G, G), bool)
+        bank_clear = (vb.astype(np.float32).mean(0) >= 0.8) & ws_full & in_fov
+        if int(bank_clear.sum()) >= 100:
+            good_occ = [int(((~vb[r]) & bank_clear).sum()) for r in range(len(vb)) if float(vb[r].mean()) >= 0.5]
+            occ_bar = max(100, int(2.5 * (max(good_occ) if good_occ else 0)) + 40)
+            arm_occ = (~s["valid_e"].astype(bool)) & bank_clear
+            occ_n = int(arm_occ.sum())
+            if occ_n >= occ_bar and (occ_n / float(bank_clear.sum())) >= 0.12:
+                comps = _components(arm_occ, min_cells=20)
+                big = max(comps, key=lambda m: int(m.sum())) if comps else arm_occ
+                box = _box(big)
+                claims.append(dict(
+                    kind="INCOMPLETE", box=box, score=round(occ_n / float(bank_clear.sum()), 3), since="end",
+                    text=f"robot arm remained obstructing the workspace ({where(box)}) at the end, unlike all {n_good} good runs",
+                    evidence=f"{occ_n} occluded workspace cells ({occ_n / float(bank_clear.sum()):.0%}); good runs at most {max(good_occ) if good_occ else 0}",
+                ))
     for c in claims:
         for k in ("zone_idx", "fill", "lo", "hi"):
             c.pop(k, None)
