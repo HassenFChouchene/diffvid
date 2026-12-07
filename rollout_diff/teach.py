@@ -354,6 +354,17 @@ def teach(states, runs=(), task="", log=print):
         raw = cv2.morphologyEx(raw.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
         raw = cv2.dilate(raw, np.ones((2 * WIN + 1, 2 * WIN + 1), np.uint8)) > 0   # things land a little apart each run
         zones = _components(raw)
+    if not zones and changed.any():  # thin/varied-spot items inside one container: ±2-cell consensus fallback
+        dil_ch = np.stack([cv2.dilate(c.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0 for c in changed])
+        raw_dil = (dil_ch.mean(0) >= ZONE_SHARE) & (var_e > var_s)
+        raw_dil &= cv2.dilate(changed.any(0).astype(np.uint8), np.ones((2 * WIN + 1, 2 * WIN + 1), np.uint8)) > 0
+        if SUBZONES:
+            cand_z = _grow_apart(_components(raw_dil, min_cells=2), WIN)
+            cand_z = [z for z in cand_z if z.sum() >= MIN_CELLS]
+        else:
+            cand_z = _components(raw_dil)
+        min_runs = max(2, int(np.ceil(ZONE_SHARE * n)))
+        zones = [z for z in cand_z if sum(1 for r in range(n) if (changed[r] & z).any()) >= min_runs]
     zones.sort(key=lambda m: _box(m)[0])
     zone_any = np.any(zones, axis=0) if zones else np.zeros((G, G), bool)
     near_zone = cv2.dilate(zone_any.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
@@ -445,7 +456,8 @@ def teach(states, runs=(), task="", log=print):
         loo[r] = np.where(Ve_bank[r], _box3_smooth(d, Ve_bank[r])[0], 0.0)
         loo_raw[r] = np.where(Ve_bank[r], d, 0.0)
     k3 = np.ones((3, 3), np.uint8)
-    left_thr = np.maximum(cv2.dilate(loo.max(0), k3) + LEFT_MARGIN, LEFT_FLOOR).astype(np.float32)
+    k_left = np.ones((2 * WIN + 1, 2 * WIN + 1), np.uint8)
+    left_thr = np.maximum(cv2.dilate(loo.max(0), k_left) + LEFT_MARGIN, LEFT_FLOOR).astype(np.float32)
     # VANISHED bar: in good runs everything that leaves its place arrives somewhere; the worst such match.
     van_meta = {}
     if VANISH and zones:
@@ -777,7 +789,7 @@ def _align_eval_to_demo(model, s, min_shift_px: float = 3.0):
 
 
 # ---------------------------------------------------------------- check
-def check(model, s, small_parts=False):
+def check(model, s, small_parts=False, ignore_distractors=False):
     """A run's state -> list of claims (kind, text, box, evidence), checked against the taught good runs."""
     s = _align_eval_to_demo(model, s)
     s = _apply_self_bg(model, s)
@@ -894,6 +906,8 @@ def check(model, s, small_parts=False):
             else:
                 obj_sim = 0.0
             if obj_sim < TASK_OBJ_SIM:
+                if ignore_distractors:
+                    continue
                 flat_demo = model.get("self_bg_flat")
                 on_flat_mat = False
                 if flat_demo is not None:
@@ -1399,6 +1413,7 @@ def main_check(argv):
                         help="HTML report: the video report for one run; a summary linking one video report per run for several"),
         ap.add_argument("--json", help="also write the claims as JSON"),
         ap.add_argument("--small-parts", action="store_true", help="also look for thin or small things (screws); noisier on cluttered scenes"),
+        ap.add_argument("--ignore-distractors", action="store_true", help="ignore unchanged start-frame tabletop distractors that do not match demo task objects"),
         ap.add_argument("--objects", action="store_true", help=OBJECTS_HELP + " (the model must be taught with --objects)"),
         ap.add_argument("--tracker", choices=("sam2", "sam3"), default=None,
                         help="object tracker override for --objects (defaults to the tracker used in teach)")))
@@ -1435,7 +1450,7 @@ def main_check(argv):
         try:
             fb = load_run(r, fps=fps, cam=cam)
             s = run_state(fb, fps=fps, cam=cam, mask_model=mm, fine=args.small_parts, spec=r)
-            claims = check(model, s, small_parts=args.small_parts)
+            claims = check(model, s, small_parts=args.small_parts, ignore_distractors=args.ignore_distractors)
             info = ""
             if tref:
                 fa_t, A_fp, prof = tref
