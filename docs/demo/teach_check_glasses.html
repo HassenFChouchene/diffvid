@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>rollout-diff report</title>
+<title>diffvid report</title>
 <style>
 :root { --bg:#f4f6f9; --card:#fff; --ink:#16202a; --muted:#5d6b78; --line:#d5dce3; --accent:#e11d48; }
 @media (prefers-color-scheme: dark) { :root { --bg:#11151b; --card:#1a2029; --ink:#e6ebf0; --muted:#94a3b8; --line:#2b3544; --accent:#fb7185; } }
@@ -63,12 +63,12 @@ input[type=range] { flex:1; min-width:160px; }
 <body>
 <div style="background:#16202a;color:#e6ebf0;padding:8px 16px;font:13px/1.4 system-ui,sans-serif;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
   <a href="index.html" style="color:#fff;text-decoration:none;font-weight:600">&larr; All live demos</a>
-  <span style="opacity:.8">rollout-diff v1.0.0 teach/check report &middot; click any finding below, press Space to play, press F to flicker</span>
+  <span style="opacity:.8">diffvid v1.0.0 teach/check report &middot; click any finding below, press Space to play, press F to flicker</span>
   <a href="https://github.com/HassenFChouchene/diffvid" style="color:#fb7185;text-decoration:none;font-weight:600">GitHub &rarr;</a>
 </div>
 <main>
 <section class="card">
-  <h1>rollout-diff <span class="verdict fail">FAIL</span></h1>
+  <h1>diffvid <span class="verdict fail">FAIL</span></h1>
   <div class="muted">A: kantine/piling_glasses#0 (timing reference; active 18.6 s (good runs 10.2-14.9 s)) &middot; B: kantine/eval_act_piling_glasses#7<br>A 15.0 s, B 19.9 s (active 10.3 s &rarr; 18.6 s, +8.3 s) &middot; fingerprint global &middot; end diff score 0.41 &middot; timing items &lt; 1 s hidden &middot; checked against 6 taught good runs</div>
   
   <ul class="items" id="items"></ul>

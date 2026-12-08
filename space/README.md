@@ -1,5 +1,5 @@
 ---
-title: rollout-diff
+title: diffvid
 emoji: 🤖
 colorFrom: blue
 colorTo: red
@@ -10,7 +10,7 @@ pinned: false
 license: apache-2.0
 ---
 
-# rollout-diff Space
+# diffvid Space
 
 A git diff for robot runs — compare two fixed-camera videos of the same robot job in the same start scene, with no VLM and no training (Apache-2.0).
 

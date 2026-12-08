@@ -1,4 +1,4 @@
-"""SAM 2.1 object tracking, change onsets, and the adapter to rollout-diff's HTML report."""
+"""SAM 2.1 object tracking, change onsets, and the adapter to diffvid's HTML report."""
 import cv2
 import numpy as np
 
@@ -121,7 +121,7 @@ def _region_onset(frames, start_plate, end_plate, mask_g):
 
 
 def spot_world(fa, fb, res, use_robot_mask=True, goods=(), change_model=None, mask_model=None, match_model=None):
-    """Adapter from compare_world() to rollout-diff's HTML report `spatial` dictionary.
+    """Adapter from compare_world() to diffvid's HTML report `spatial` dictionary.
 
     Fixes two critical UX pitfalls:
       1. When DTW `open_end` stops early (e.g. B ended early), appends a final outcome step

@@ -1,4 +1,4 @@
-"""Score the full `rollout-diff teach` + `check` (end state, timing, mid-run moments) against labels, before and
+"""Score the full `diffvid teach` + `check` (end state, timing, mid-run moments) against labels, before and
 after the failure/difference split, from one run per task.
 
     python experiments/check_eval.py                         # every task (data/teach_eval + data/check_eval manifests)
@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "experiments"))
 import teach_eval as TE  # noqa: E402
-from rollout_diff import teach as T  # noqa: E402
+from diffvid import teach as T  # noqa: E402
 
 
 def tasks(names=None):

@@ -1,8 +1,8 @@
 """Unit tests for spatial diff categories (SETUP DIFF, MID-RUN DIFF, END DIFF) and neutral HTML diff badge."""
 import numpy as np
 
-from rollout_diff.core import lab_grid, spatial_diff
-from rollout_diff.report import diff_badge, summary, write_html
+from diffvid.core import lab_grid, spatial_diff
+from diffvid.report import diff_badge, summary, write_html
 
 
 def _norm_patches(n, seed=0):
@@ -224,7 +224,7 @@ def test_robot_masked_midrun_drops_tiny_specks_and_merges_flickers():
 
 def test_trim_idle_preserves_slow_motion_tail():
     """Slow continuous motion (each 0.1 s step < 0.02, but 0.5 s step > 0.03) is NOT chopped off as idle."""
-    from rollout_diff.core import trim_idle
+    from diffvid.core import trim_idle
     # 10 still frames -> 10 fast frames -> 20 slow drifting frames -> 10 still frames
     angles = np.concatenate([
         np.zeros(10),

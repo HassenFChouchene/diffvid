@@ -1,11 +1,11 @@
-"""Fast CPU unit tests for `rollout-diff batch` pair resolution, dashboard HTML, Markdown, and caching."""
+"""Fast CPU unit tests for `diffvid batch` pair resolution, dashboard HTML, Markdown, and caching."""
 import json
 import re
 
 import numpy as np
 import pytest
 
-from rollout_diff.batch import (
+from diffvid.batch import (
     _memoize_robot_mask,
     format_markdown,
     match_starts,
@@ -88,7 +88,7 @@ def test_memoize_robot_mask_computes_reference_once():
 
 
 def test_run_batch_writes_dashboard_markdown_json_and_handles_errors(monkeypatch, tmp_path):
-    import rollout_diff.batch as batch_mod
+    import diffvid.batch as batch_mod
 
     def fake_load(spec, fps=10, cam="side"):
         if "broken" in spec:

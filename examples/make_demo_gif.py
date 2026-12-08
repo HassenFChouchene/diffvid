@@ -11,8 +11,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from rollout_diff.core import compare, load_run
-from rollout_diff.report import COLORS, _steps, summary
+from diffvid.core import compare, load_run
+from diffvid.report import COLORS, _steps, summary
 
 ap = argparse.ArgumentParser()
 ap.add_argument("a")
@@ -25,7 +25,7 @@ ap.add_argument("--width", type=int, default=320, help="width of each run's pict
 ap.add_argument("--alike", type=float, help="'looks alike' level (default per --fp)")
 ap.add_argument("--min", type=float, default=1.0, help="hide items shorter than this many seconds")
 ap.add_argument("--object", help="also run the object check for this object and draw its box")
-ap.add_argument("--target", help="where the object should end (see rollout-diff --target)")
+ap.add_argument("--target", help="where the object should end (see diffvid --target)")
 ap.add_argument("--world-diff", action="store_true",
                 help="draw what changed in the world instead of timing: missing / extra / wrong place / lost from view")
 ap.add_argument("--also", nargs="*", default=[], help="with --world-diff: more good runs to compare B with")
@@ -73,7 +73,7 @@ fa, fb = load_run(args.a, args.fps, args.cam), load_run(args.b, args.fps, args.c
 res = compare(fa, fb, fps=args.fps, fp=args.fp, alike=args.alike, **({"spatial": False} if args.world_diff else {}))
 world = []
 if args.world_diff:
-    from rollout_diff.world_diff import spot_world
+    from diffvid.world_diff import spot_world
     res["spatial"] = spot_world(fa, fb, res, goods=[load_run(g, args.fps, args.cam) for g in args.also])
     world = sorted((it for it in res["spatial"]["items"]
                     if not it["info"] or it["kind"] == "SAME OUTCOME" or it.get("track")),
@@ -82,7 +82,7 @@ if args.world_diff:
         print(f"  {it['kind']:15s} {plain(it)}")
 obj_items = None
 if args.object:
-    from rollout_diff.objects import draw, object_items
+    from diffvid.objects import draw, object_items
     obj_items, ta, tb, _ = object_items(fa, fb, args.object, fps=args.fps, target=args.target)
     fa, fb = draw(fa, ta), draw(fb, tb)
 shown, verdict = summary(res, args.min, None, obj_items)

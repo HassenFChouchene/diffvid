@@ -1,15 +1,15 @@
-"""rollout-diff: compare two videos of the same robot job.
+"""diffvid: compare two videos of the same robot job.
 
-    rollout-diff good.mp4 new.mp4 --world-diff --out report.html          (what changed in the world, plus timing)
-    rollout-diff good.mp4 new.mp4 --world-diff --also good2.mp4 good3.mp4  (several good runs: normal variation)
-    rollout-diff good.mp4 new.mp4 --out report.html                       (timing only)
-    rollout-diff data/bb/b1#7 data/bb/b2#5 --cam top --fp residual --out report.html --json diff.json
+    diffvid good.mp4 new.mp4 --world-diff --out report.html          (what changed in the world, plus timing)
+    diffvid good.mp4 new.mp4 --world-diff --also good2.mp4 good3.mp4  (several good runs: normal variation)
+    diffvid good.mp4 new.mp4 --out report.html                       (timing only)
+    diffvid data/bb/b1#7 data/bb/b2#5 --cam top --fp residual --out report.html --json diff.json
 
-    rollout-diff calibrate REF GOOD1 GOOD2 GOOD3 ... --out floor.json [--cam top --fp residual]
-    rollout-diff REF NEW --floor floor.json --out report.html [--end-check]
-    rollout-diff batch REF_OR_DIR_A DIR_OR_DS_B --out dashboard_dir/ [--episodes 0-9 --world-diff]
-    rollout-diff teach GOOD_RUNS... --out task.teach          (learn the task from good runs)
-    rollout-diff check task.teach RUNS... --out check.html    (check any run against it)
+    diffvid calibrate REF GOOD1 GOOD2 GOOD3 ... --out floor.json [--cam top --fp residual]
+    diffvid REF NEW --floor floor.json --out report.html [--end-check]
+    diffvid batch REF_OR_DIR_A DIR_OR_DS_B --out dashboard_dir/ [--episodes 0-9 --world-diff]
+    diffvid teach GOOD_RUNS... --out task.teach          (learn the task from good runs)
+    diffvid check task.teach RUNS... --out check.html    (check any run against it)
 
 --model / --change-model / --mask-model load trained models from a separate package (not part of this repository).
 
@@ -59,7 +59,7 @@ def _spot():
 
 
 def main_calibrate(argv):
-    ap = argparse.ArgumentParser(prog="rollout-diff calibrate",
+    ap = argparse.ArgumentParser(prog="diffvid calibrate",
                                  description="Learn what 'normal' looks like from good runs of the same job.")
     ap.add_argument("ref", help="reference run (later used as A)")
     ap.add_argument("good", nargs="+", help="at least 3 more good runs")
@@ -118,7 +118,7 @@ def main_batch(argv):
     from .batch import match_starts, resolve_batch_pairs, run_batch
 
     ap = argparse.ArgumentParser(
-        prog="rollout-diff batch",
+        prog="diffvid batch",
         description="Compare many video pairs at once and write a checkpoint HTML dashboard + Markdown/JSON summary.",
     )
     ap.add_argument("a", help="reference video/episode, folder of videos, or LeRobot dataset (local or HF Hub)")
@@ -148,7 +148,7 @@ def main_batch(argv):
     ap.add_argument("--pair", choices=["name", "start"], default="name",
                     help="name: pair by file name / episode index; start: compare each B with the A run whose first "
                          "frame is most alike, and skip B runs that no A run starts like (fair A/B on eval sets)")
-    ap.add_argument("--floor", help="calibration from 'rollout-diff calibrate' with A as its reference: adds the "
+    ap.add_argument("--floor", help="calibration from 'diffvid calibrate' with A as its reference: adds the "
                                     "learnt step-timing check and PASS/FAIL (sets --cam/--fp/--fps/--alike)")
     ap.add_argument("--reports", choices=["all", "diff"], default="all",
                     help="per-episode HTML reports for all pairs, or only for pairs with differences")
@@ -190,7 +190,7 @@ def main_batch(argv):
         notes.append(f"step timing calibrated on {floor['runs']} good runs")
     note = " · ".join(notes)
 
-    print(f"rollout-diff batch: {len(pairs)} pairs  A={args.a}  B={args.b}", flush=True)
+    print(f"diffvid batch: {len(pairs)} pairs  A={args.a}  B={args.b}", flush=True)
     out = run_batch(
         pairs, args.out, name_a=args.a, name_b=args.b, fps=args.fps, cam=args.cam, fp=args.fp,
         alike=args.alike, idle=args.idle, spatial=not args.no_spatial, spatial_thr=args.spatial_thr,
@@ -229,25 +229,25 @@ def main(argv=None):
         from . import watch
         return watch.main_watch(argv[1:])
     ap = argparse.ArgumentParser(
-        prog="rollout-diff",
+        prog="diffvid",
         description="Compare robot runs on video and see what went differently.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "commands:\n"
-            "  rollout-diff teach GOOD... --out task.teach         learn a task from a few good runs\n"
-            "  rollout-diff check task.teach RUNS... --out c.html  check new runs against a taught task\n"
-            "  rollout-diff watch task.teach --source 0            live fixed-camera workcell QA & HMI\n"
-            "  rollout-diff batch A B --out dashboard/             compare two folders or datasets\n"
-            "  rollout-diff calibrate REF GOOD... --out f.json     calibrate two-video timing thresholds\n"
-            "  rollout-diff A B --world-diff --out report.html     compare just two runs directly\n"
+            "  diffvid teach GOOD... --out task.teach         learn a task from a few good runs\n"
+            "  diffvid check task.teach RUNS... --out c.html  check new runs against a taught task\n"
+            "  diffvid watch task.teach --source 0            live fixed-camera workcell QA & HMI\n"
+            "  diffvid batch A B --out dashboard/             compare two folders or datasets\n"
+            "  diffvid calibrate REF GOOD... --out f.json     calibrate two-video timing thresholds\n"
+            "  diffvid A B --world-diff --out report.html     compare just two runs directly\n"
             "\n"
-            "Run 'rollout-diff <command> --help' for command-specific options."
+            "Run 'diffvid <command> --help' for command-specific options."
         ),
     )
     ap.add_argument("a", help="reference run: video file or LeRobot folder#episode")
     ap.add_argument("b", help="run to check")
     _common(ap)
-    ap.add_argument("--floor", help="calibration from 'rollout-diff calibrate' (sets --cam/--fp/--fps/--alike)")
+    ap.add_argument("--floor", help="calibration from 'diffvid calibrate' (sets --cam/--fp/--fps/--alike)")
     ap.add_argument("--end-check", action="store_true",
                     help="experimental: also check B's final view on the task patches (needs --floor; "
                          "only meaningful when the robot returns to its start pose)")
@@ -428,7 +428,7 @@ def main(argv=None):
     gated = bool(args.check or floor is not None or args.object)
     badge, _ = diff_badge(shown, gated=gated, verdict=verdict)
 
-    print(f"rollout-diff  A {args.a} ({len(fa) / args.fps:.1f} s)  B {args.b} ({len(fb) / args.fps:.1f} s)", flush=True)
+    print(f"diffvid  A {args.a} ({len(fa) / args.fps:.1f} s)  B {args.b} ({len(fb) / args.fps:.1f} s)", flush=True)
     if res.get("start_scene_warning"):
         print(f"  WARNING: {res['start_scene_warning']}", flush=True)
     for it in shown:

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>rollout-diff — Live Interactive Demo Reports</title>
+  <title>diffvid — Live Interactive Demo Reports</title>
   <style>
     :root {
       --bg: #f4f6f9;
@@ -194,14 +194,14 @@
   <main>
     <header>
       <div class="kicker">v1.0.0 Live Interactive Reports &middot; Zero Install</div>
-      <h1>rollout-diff</h1>
+      <h1>diffvid</h1>
       <p class="lead">
         A git diff for robot runs. Click any v1.0.0 report below to scrub both videos in sync,
         click individual findings, inspect SAM 2.1 object trajectories, toggle the difference heatmap,
         and use flicker view &mdash; 100% Apache-2.0 with no LLM and no training.
       </p>
       <div class="cta-row">
-        <code class="cmd">rollout-diff check task.teach eval_runs/ --objects --out check.html</code>
+        <code class="cmd">diffvid check task.teach eval_runs/ --objects --out check.html</code>
         <a class="gh-btn" href="https://github.com/HassenFChouchene/diffvid">GitHub Repository &rarr;</a>
       </div>
     </header>
@@ -216,7 +216,7 @@
           </div>
           <p class="desc">
             The block is knocked off the turntable onto the table and never reaches the basket.
-            <code>rollout-diff check --objects</code> tracks its full fall with SAM 2.1, flags
+            <code>diffvid check --objects</code> tracks its full fall with SAM 2.1, flags
             <code>NOT PLACED</code> and <code>UNEXPECTED</code> on the table, and marks the basket <code>INCOMPLETE</code>.
           </p>
           <div class="tags">
@@ -321,7 +321,7 @@
             <span class="badge batch">BATCH &middot; v1.0.0</span>
           </div>
           <p class="desc">
-            Summarize a whole folder or LeRobot checkpoint in one command (<code>rollout-diff batch</code>).
+            Summarize a whole folder or LeRobot checkpoint in one command (<code>diffvid batch</code>).
             Filter by PASS/FAIL, sort worst-first, inspect active-time shifts, and click any row to jump
             directly into its synced v1.0.0 video report.
           </p>
@@ -336,7 +336,7 @@
     </section>
 
     <footer>
-      Generated with <strong>rollout-diff v1.0.0</strong> (Apache-2.0) using DINOv2, Grounding DINO tiny, and SAM 2.1 small &middot;
+      Generated with <strong>diffvid v1.0.0</strong> (Apache-2.0) using DINOv2, Grounding DINO tiny, and SAM 2.1 small &middot;
       <a href="https://github.com/HassenFChouchene/diffvid">Source &amp; Docs</a>
     </footer>
   </main>

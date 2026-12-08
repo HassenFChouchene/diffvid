@@ -1,7 +1,7 @@
 """Object check logic on made-up detector boxes (no model, no GPU):  python -m pytest tests  or  python tests/test_objects.py"""
 import numpy as np
 
-from rollout_diff import objects
+from diffvid import objects
 
 # Sizes and scores as measured on the spinning-table runs: at the start the cube scores highest (about 0.5);
 # the basket (0.4 here) outscores the cube inside it (0.3); flat red tape scores about 0.32.
@@ -74,7 +74,7 @@ def test_target_knocked_off_is_outside():
 
 
 def test_early_end_fails_unless_object_confirmed():
-    from rollout_diff.report import summary
+    from diffvid.report import summary
     res = dict(fps=10, trim_a=(0, 100), trim_b=(0, 60),       # B's video stops 3 s before A's (the return to rest)
                items=[dict(kind="ENDS EARLY", a=[70, 99], b=None, frames=30, step=59)])
     ok = [dict(kind="OBJECT OK", b_frame=59, text="cube ends inside the basket, like in A")]

@@ -1,4 +1,4 @@
-"""Fast CPU unit tests for video/GIF export (`export.py`) and 3-line Python API (`rollout_diff.diff/batch`)."""
+"""Fast CPU unit tests for video/GIF export (`export.py`) and 3-line Python API (`diffvid.diff/batch`)."""
 import json
 import sys
 import types
@@ -6,8 +6,8 @@ import types
 import cv2
 import numpy as np
 
-import rollout_diff as rd
-from rollout_diff.export import render_diff_frames, write_video
+import diffvid as rd
+from diffvid.export import render_diff_frames, write_video
 
 
 def _mock_res_and_frames():
@@ -52,7 +52,7 @@ def test_write_video_exports_valid_mp4_and_gif(tmp_path):
 
 def test_python_api_diff_and_wandb_logging(monkeypatch, tmp_path):
     res, fa, fb = _mock_res_and_frames()
-    import rollout_diff.core as core_mod
+    import diffvid.core as core_mod
 
     monkeypatch.setattr(core_mod, "compare", lambda *a, **kw: res)
     d = rd.diff(fa, fb, min_s=0.5)
@@ -78,7 +78,7 @@ def test_python_api_diff_and_wandb_logging(monkeypatch, tmp_path):
 
 def test_missing_video_gives_clean_error_and_compare_logs(tmp_path):
     import pytest
-    from rollout_diff.core import compare, video_frames
+    from diffvid.core import compare, video_frames
 
     with pytest.raises(FileNotFoundError, match="Video file not found"):
         video_frames(tmp_path / "does_not_exist.mp4")

@@ -1,4 +1,4 @@
-# `rollout-diff` — Project Plan ("Git Diff for Robot Runs")
+# `diffvid` — Project Plan ("Git Diff for Robot Runs")
 
 **Compare two videos of the same robot job and say, in plain words, what changed: where the new run is slower, does something extra, skips a step, or goes wrong.**
 
@@ -8,7 +8,7 @@
 
 * **Video A** = a good run (e.g. yesterday).
 * **Video B** = a new run (e.g. after a software or policy update).
-* `rollout-diff` lines the two videos up in time, even if one is slower, and reports every difference with **what**, **when** and **how much**.
+* `diffvid` lines the two videos up in time, even if one is slower, and reports every difference with **what**, **when** and **how much**.
 
 ### Easy example
 
@@ -23,7 +23,7 @@ A:  0–2 s approach  ·  2–3 s above cup  ·  3–5 s grasp  ·  5–8 s move
 Output:
 
 ```text
-rollout-diff  A.mp4  B.mp4  --steps A_steps.csv
+diffvid  A.mp4  B.mp4  --steps A_steps.csv
 
 00.0 – 02.0 s   SAME
 02.0 – 04.0 s   SLOWER     +2.0 s   robot still   step "above cup"
@@ -113,17 +113,17 @@ Only for a free sentence like *"the cup is next to the box"*: the two frames of 
 ## 4. CLI
 
 ```bash
-pip install rollout-diff        # check the name is free on PyPI first
+pip install diffvid        # check the name is free on PyPI first
 
 # report for two runs
-rollout-diff good.mp4 new.mp4 --steps good_steps.csv --out report.html
+diffvid good.mp4 new.mp4 --steps good_steps.csv --out report.html
 
 # learn the noise floor from several good runs, then gate a new run
-rollout-diff calibrate good_*.mp4 --out floor.json
-rollout-diff good.mp4 new.mp4 --floor floor.json --json diff.json   # exit 0 / 1
+diffvid calibrate good_*.mp4 --out floor.json
+diffvid good.mp4 new.mp4 --floor floor.json --json diff.json   # exit 0 / 1
 
 # optional plain-language notes
-rollout-diff good.mp4 new.mp4 --ai ollama:qwen2.5vl
+diffvid good.mp4 new.mp4 --ai ollama:qwen2.5vl
 ```
 
 ---
@@ -131,10 +131,10 @@ rollout-diff good.mp4 new.mp4 --ai ollama:qwen2.5vl
 ## 5. Repository (keep it small)
 
 ```text
-rollout-diff/
+diffvid/
 ├── README.md               # 10-second GIF of the synced report, quickstart, honest limits
 ├── pyproject.toml          # CLI entry point, MIT licence
-├── rollout_diff/
+├── diffvid/
 │   ├── video.py            # read + downscale frames, fixed fps (OpenCV)
 │   ├── align.py            # fingerprints + banded DTW
 │   ├── hunks.py            # labels, "robot still", step names, noise floor (v2: patch-level compare)
@@ -402,19 +402,19 @@ DINOv2-small fingerprint per frame + banded DTW + the six labels + "robot still"
 The proven code now lives in a small package; the experiment scripts import from it.
 
 ```text
-rollout_diff/
+diffvid/
   core.py      read runs (video file or LeRobot folder#episode), DINOv2 fingerprints (global / residual),
                idle trimming, banded open-end DTW, labels, per-step grouping, compare()
   report.py    one-line summary per item, PASS/FAIL, single-file HTML report (frames embedded)
-  cli.py       the rollout-diff command
+  cli.py       the diffvid command
 pyproject.toml installs the command: pip install -e .   (in .venv: --no-deps, packages already there)
 ```
 
 **Command:**
 
 ```bash
-rollout-diff "data/bb/b1#7" "data/bb/b2#5" --cam top --fp residual --out report.html --json diff.json
-rollout-diff run_a.mp4 run_b.mp4 --out report.html          # plain video files work too
+diffvid "data/bb/b1#7" "data/bb/b2#5" --cam top --fp residual --out report.html --json diff.json
+diffvid run_a.mp4 run_b.mp4 --out report.html          # plain video files work too
 ```
 
 Options: `--cam`, `--fp global|residual`, `--fps`, `--alike`, `--idle`, `--min` (hide items shorter than this, default 1 s), `--out`, `--json`. Exit code 0 = PASS, 1 = FAIL. Defaults for "looks alike" are the measured p99 levels (global 0.22, residual 0.80).
@@ -436,7 +436,7 @@ Options: `--cam`, `--fp global|residual`, `--fps`, `--alike`, `--idle`, `--min` 
 **Next steps (updated):**
 
 1. README for GitHub: what it does, the GIF of the report, the honest results tables, limits (no success labels yet; thresholds measured on two datasets).
-2. `rollout-diff calibrate good_runs...` → measured "alike" level and per-step timing band, saved to a file and used by the diff.
+2. `diffvid calibrate good_runs...` → measured "alike" level and per-step timing band, saved to a file and used by the diff.
 3. Success from video (object facts, v3), e.g. "is the switch up at the end?".
 4. Licence file (MIT planned) and first git commit, when the user decides.
 
@@ -474,7 +474,7 @@ Clearly weaker than on the first two datasets: many catches are not at the plant
 
 **Data:** `ewinchell07/so101-spinning-table-success-head-wrist` (25 successes) and `ewinchell07/so101-spinning-table-failures` (3 real failures), Apache-2.0, head camera, same setup. The larger `-success-head` set (63 runs) was filmed in a different setup (other camera pose and table), so it cannot be compared with the failures.
 
-**How:** runs exported as plain mp4 (`experiments/export_mp4.py`), then only the `rollout-diff` command (`experiments/spin_eval.sh`): calibrate on the 13 even-numbered successes (reference ok_20, median length), diff the 12 odd-numbered successes and the 3 failures.
+**How:** runs exported as plain mp4 (`experiments/export_mp4.py`), then only the `diffvid` command (`experiments/spin_eval.sh`): calibrate on the 13 even-numbered successes (reference ok_20, median length), diff the 12 odd-numbered successes and the 3 failures.
 
 | Test | Global | Residual |
 | :--- | :---: | :---: |
@@ -497,7 +497,7 @@ Clearly weaker than on the first two datasets: many catches are not at the plant
 * A step much faster than in any good run (calibrated like SLOW STEP): fail_00 z 6.0 below the alarm level 8.8, and ok_23 flagged.
 * B's final view patch by patch against all good runs' final views: points at the right cell (cube on the floor, 11× normal), but good runs reach 6.7× with only 13 to learn from.
 
-**Object check** (`rollout_diff/objects.py`): Grounding DINO tiny (Apache-2.0, `transformers`) finds the object by name every 5th frame plus the last 5, at 480 px; the time is then pinned down frame by frame.
+**Object check** (`diffvid/objects.py`): Grounding DINO tiny (Apache-2.0, `transformers`) finds the object by name every 5th frame plus the last 5, at 480 px; the time is then pinned down frame by frame.
 * About 0.6 s per frame on the laptop GPU (power-capped at 40 W, shared with another app); batches of 8 at 800 px overflowed 8 GB and crawled. The image preparation is only 26 ms.
 * For "cube", the basket is often the best box (score 0.4–0.56 against 0.27–0.39 for the cube inside it), and a flat strip of red tape scores 0.21–0.33. So all boxes are kept, the object's size and shape (area, width/height) are learned from A's first second (the cube alone on the turntable), and only boxes within 4× area and 1.6× shape count, with score ≥ 0.25.
 * Ends: good runs end at most 0.15 picture widths apart (about 2 cube sizes); fail_00 ends 0.29 from the nearest good end. Without a target: B fails when its end is more than 3 object sizes from A's. With `--target basket`: B fails when the object ends outside the best "basket" box of its last frame, if it ends inside in A ("basket" scores only 0.21–0.27, but it is always the best box).

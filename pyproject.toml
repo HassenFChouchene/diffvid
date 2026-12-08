@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "diffvid"
-version = "1.0.1"
+version = "1.1.0"
 description = "A git diff for robot runs: teach from a few good runs and check new rollouts (or diff two videos) for end-state, object-level, and timing failures — no VLM, no training, 100% Apache-2.0."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -35,7 +35,9 @@ Issues = "https://github.com/HassenFChouchene/diffvid/issues"
 "Live Demo" = "https://hassenfchouchene.github.io/diffvid/demo/"
 
 [project.scripts]
-rollout-diff = "rollout_diff.cli:main"
+diffvid = "diffvid.cli:main"
+rollout-diff = "diffvid.cli:main"                # old command name, still works
 
 [tool.setuptools]
-packages = ["rollout_diff", "rollout_diff.world", "rollout_diff._locotrack"]
+packages = ["diffvid", "diffvid.world", "diffvid._locotrack"]
+py-modules = ["rollout_diff"]                     # old import name, still works

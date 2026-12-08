@@ -142,7 +142,7 @@ def render_diff_frames(res, fa, fb, name_a="A", name_b="B", min_s=1.0, floor_ite
 
         canvas = np.full((total_h, total_w, 3), (27, 21, 17), dtype=np.uint8)
         # Header bar
-        cv2.putText(canvas, "rollout-diff", (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (240, 244, 248), 2, cv2.LINE_AA)
+        cv2.putText(canvas, "diffvid", (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (240, 244, 248), 2, cv2.LINE_AA)
         bw = _draw_pill(canvas, badge_txt, 128, 7, badge_bgr, scale=0.46, thick=1)
         act_str = f"active {act_a:.1f}s -> {act_b:.1f}s ({act_d:+.1f}s)"
         cv2.putText(canvas, act_str, (138 + bw, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (184, 163, 148), 1, cv2.LINE_AA)

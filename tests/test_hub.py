@@ -6,9 +6,9 @@ import cv2
 import numpy as np
 import pandas as pd
 
-from rollout_diff import hub
-from rollout_diff.core import compare, load_run, start_scene_score
-from rollout_diff.report import write_html
+from diffvid import hub
+from diffvid.core import compare, load_run, start_scene_score
+from diffvid.report import write_html
 
 
 def _write_mp4(path, n_frames=15, color=(40, 120, 200), fps=10):

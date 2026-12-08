@@ -1,7 +1,7 @@
 """Load individual episodes from local or Hugging Face Hub LeRobot datasets (v2.0/v2.1 and v3.0).
 
 Syntax matches local folders:
-    rollout-diff lerobot/svla_so101_pickplace#0 lerobot/svla_so101_pickplace#12 --cam side
+    diffvid lerobot/svla_so101_pickplace#0 lerobot/svla_so101_pickplace#12 --cam side
 
 Downloads ONLY `meta/info.json`, the single metadata parquet shard (v3.0), and the 1 video file
 containing the requested episode — never the whole dataset.

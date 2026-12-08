@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run after experiments/export_mp4.py has written data/spin/mp4 (ok_XX.mp4, fail_XX.mp4).
-# rollout-diff on plain mp4 files: calibrate on even-numbered successes, test odd successes + 3 real failures
-R=./.venv/Scripts/rollout-diff.exe
+# diffvid on plain mp4 files: calibrate on even-numbered successes, test odd successes + 3 real failures
+R=./.venv/Scripts/diffvid.exe
 V=data/spin/mp4
 REF=$(./.venv/Scripts/python.exe -c "
 import cv2, glob

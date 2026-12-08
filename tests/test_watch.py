@@ -1,4 +1,4 @@
-"""Unit tests for rollout-diff watch: CycleDetector, WatchSession, JSONL audit log, webhook, and HMI server."""
+"""Unit tests for diffvid watch: CycleDetector, WatchSession, JSONL audit log, webhook, and HMI server."""
 from __future__ import annotations
 
 import json
@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import numpy as np
 
-from rollout_diff import watch as W
+from diffvid import watch as W
 
 
 def _solid(val: int, h: int = 96, w: int = 128) -> np.ndarray:
@@ -113,7 +113,7 @@ def test_watch_session_jsonl_snapshots_webhook_and_hmi(tmp_path):
 
         # Probe HMI HTML + /api/status + /api/snapshot/2.jpg + /api/reset
         html = urllib.request.urlopen(f"http://127.0.0.1:{hmi_port}/", timeout=3).read().decode("utf-8")
-        assert "rollout-diff watch" in html and "Shift Yield" in html
+        assert "diffvid watch" in html and "Shift Yield" in html
 
         st = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{hmi_port}/api/status", timeout=3).read())
         assert st["station"] == "Test Cell A"

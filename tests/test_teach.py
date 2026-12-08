@@ -1,8 +1,8 @@
 """Teach / check on synthetic runs (no video, no model): regions, UNEXPECTED, INCOMPLETE, WRONG TARGET, quiet good run."""
 import numpy as np
 
-from rollout_diff import teach as T
-from rollout_diff.world.config import G
+from diffvid import teach as T
+from diffvid.world.config import G
 
 D = 16
 rng = np.random.default_rng(0)
@@ -429,7 +429,7 @@ def test_cpu_only_warning_and_packaging_and_cli_help(monkeypatch, capsys):
     import re
     from pathlib import Path
     import torch
-    from rollout_diff.world import models
+    from diffvid.world import models
 
     root = Path(__file__).resolve().parent.parent
     world_line = re.search(r"^world = \[(.*?)\]", (root / "pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)
@@ -446,13 +446,13 @@ def test_cpu_only_warning_and_packaging_and_cli_help(monkeypatch, capsys):
     assert len(msgs) == 1 and "CPU-only" in msgs[0] and "download.pytorch.org/whl/cu128" in msgs[0]
 
     # Top-level --help advertises teach/check/batch/calibrate
-    from rollout_diff import cli
+    from diffvid import cli
     import pytest
     with pytest.raises(SystemExit) as exc:
         cli.main(["--help"])
     assert exc.value.code == 0
     help_txt = capsys.readouterr().out
-    for cmd in ("rollout-diff teach", "rollout-diff check", "rollout-diff batch", "rollout-diff calibrate"):
+    for cmd in ("diffvid teach", "diffvid check", "diffvid batch", "diffvid calibrate"):
         assert cmd in help_txt
 
 

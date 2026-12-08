@@ -7,11 +7,11 @@ labels: bug
 
 **Command run:**
 ```bash
-rollout-diff ...
+diffvid ...
 ```
 
 **What happened:**
-Describe what `rollout-diff` reported (or the traceback).
+Describe what `diffvid` reported (or the traceback).
 
 **What you expected:**
 Describe the real difference (or why two good runs should have stayed quiet).
@@ -19,5 +19,5 @@ Describe the real difference (or why two good runs should have stayed quiet).
 **Environment:**
 - OS & Python version:
 - GPU / CPU:
-- `rollout-diff` version:
+- `diffvid` version:
 - Dataset / camera type (fixed camera, LeRobot v2/v3, `.mp4`):

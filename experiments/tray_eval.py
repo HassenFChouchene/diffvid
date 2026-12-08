@@ -16,8 +16,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from rollout_diff.core import calibrate, check_floor, compare, episode_frames
-from rollout_diff.report import summary
+from diffvid.core import calibrate, check_floor, compare, episode_frames
+from diffvid.report import summary
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data" / "tray"
