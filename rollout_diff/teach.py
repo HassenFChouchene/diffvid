@@ -421,23 +421,49 @@ def teach(states, runs=(), task="", log=print):
     obj_zone = np.array([z for z, _, _ in objs], int)
     obj_run = np.array([r for _, _, r in objs], int)
 
-    # Demo task-object patch bank: patches that actually moved (start->end changed) in good runs.
-    # Used at check time to distinguish leftover task objects from static background/lighting shifts.
+    # Demo main-object patch bank: foreground patches of the item(s) actually picked/placed in good runs,
+    # stripped of bare static background so tabletop distractors never match uncovered table patches.
     tobj_list = []
     for r, s in enumerate(states):
         cm = changed[r]
         if not cm.any():
             continue
+        bg_m = (~cm) & s["valid_s"] & s["valid_e"]
+        bg_vecs = s["E"][bg_m].astype(np.float32) if bg_m.any() else np.zeros((0, D), np.float32)
+        if len(bg_vecs) > 256:
+            bg_vecs = bg_vecs[np.linspace(0, len(bg_vecs) - 1, 256, dtype=int)]
+        if len(bg_vecs):
+            bg_vecs /= np.maximum(np.linalg.norm(bg_vecs, axis=-1, keepdims=True), 1e-8)
+
         if zone_any.any():
             src_m = cm & ~near_zone
             dst_m = cm & zone_any
+            cand_parts = []
             if src_m.any():
-                tobj_list.append(s["S"][src_m])
+                cand_parts.append(s["S"][src_m].astype(np.float32))
             if dst_m.any():
-                tobj_list.append(s["E"][dst_m])
+                cand_parts.append(s["E"][dst_m].astype(np.float32))
+            cand = np.concatenate(cand_parts, axis=0) if cand_parts else np.zeros((0, D), np.float32)
         else:
-            tobj_list.append(s["S"][cm])
-            tobj_list.append(s["E"][cm])
+            # 0-region task: keep whichever side (START or END) is further from the static background
+            sv = s["S"][cm].astype(np.float32)
+            ev = s["E"][cm].astype(np.float32)
+            if len(bg_vecs):
+                sn = sv / np.maximum(np.linalg.norm(sv, axis=-1, keepdims=True), 1e-8)
+                en = ev / np.maximum(np.linalg.norm(ev, axis=-1, keepdims=True), 1e-8)
+                sim_s = (sn @ bg_vecs.T).max(axis=1)
+                sim_e = (en @ bg_vecs.T).max(axis=1)
+                cand = np.where((sim_s <= sim_e)[:, None], sv, ev)
+            else:
+                cand = np.concatenate([sv, ev], axis=0)
+
+        if len(cand):
+            cn = cand / np.maximum(np.linalg.norm(cand, axis=-1, keepdims=True), 1e-8)
+            if len(bg_vecs):
+                fg = (cn @ bg_vecs.T).max(axis=1) < 0.78
+                if fg.any():
+                    cand = cand[fg]
+            tobj_list.append(cand)
     if tobj_list:
         tb = np.concatenate(tobj_list, axis=0).astype(np.float32)
         if len(tb) > TASK_OBJ_MAX:
@@ -852,8 +878,11 @@ def check(model, s, small_parts=False, ignore_distractors=False):
         return e + f" in {n_good} good runs (leave-one-out)"
     ones = np.ones((G, G), np.float32)
     local_flat_bg = _local_flat_bg(model, s, rc=changed)
+    task_obj_bank = model["task_obj_bank"].astype(np.float32) if "task_obj_bank" in model else None
+    has_task_bank = task_obj_bank is not None and len(task_obj_bank) > 0
+    ws_scan = np.ones((G, G), bool) if (ignore_distractors and has_task_bank) else ws
     found = []
-    for c in _components((ratio > 1.0) & ve_cmp & ~near_zone & ws):
+    for c in _components((ratio > 1.0) & ve_cmp & ~near_zone & ws_scan):
         # Suppress purely flat featureless shadow gradients whose cells all match this frame's own bare background
         if local_flat_bg is not None and bool(local_flat_bg[c].all()):
             continue
@@ -878,8 +907,6 @@ def check(model, s, small_parts=False, ignore_distractors=False):
                    f"look {float(raw[c].max()):.2f} vs at most {float(model['left_thr_raw'][c].min()):.2f} in {n_good} "
                    f"good runs (leave-one-out)") for c in _components(
             (raw > model["left_thr_raw"]) & ve_cmp & ~near_zone & ~taken & ws, min_cells=SMALL_CELLS)]
-    task_obj_bank = model["task_obj_bank"].astype(np.float32) if "task_obj_bank" in model else None
-    has_task_bank = task_obj_bank is not None and len(task_obj_bank) > 0
     for comp, dm, dm0, bar, vs, img, evid in found:
         box, peak = _box(comp), float(dm[comp].max())
         seen0 = comp & vs
@@ -893,13 +920,19 @@ def check(model, s, small_parts=False, ignore_distractors=False):
         # 1) Changed during the eval run (START != END) -> always flag (dropped / knocked-over object).
         # 2) Unchanged during the eval run (START == END) -> only flag if it matches a demo task object
         #    (leftover item never picked up) or sits on a flat bare surface where demos had no fixture.
-        if unchanged_static and has_task_bank:
+        if (unchanged_static or ignore_distractors) and has_task_bank:
             feat_e = s["E"] if comp.shape == (G, G) else s.get("E_fine", s["E"])
             c_mask = comp if comp.shape == feat_e.shape[:2] else (
                 cv2.resize(comp.astype(np.uint8), feat_e.shape[1::-1], interpolation=cv2.INTER_NEAREST) > 0
             )
             e_vecs = feat_e[c_mask].astype(np.float32)
             if len(e_vecs):
+                # Pool over the core (top-half strongest diff) cells so halo pixels around thin objects don't dilute appearance
+                if c_mask.shape == dm.shape and len(e_vecs) >= 4:
+                    dm_c = dm[c_mask]
+                    core = dm_c >= float(np.median(dm_c))
+                    if core.any():
+                        e_vecs = e_vecs[core]
                 e_mean = e_vecs.mean(0)
                 e_mean /= max(float(np.linalg.norm(e_mean)), 1e-8)
                 obj_sim = float((task_obj_bank @ e_mean).max())

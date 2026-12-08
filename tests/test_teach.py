@@ -540,3 +540,51 @@ def test_v11b_task_object_gate_ignores_static_lamp_but_catches_leftover_and_drop
     assert any(c["kind"] == "UNEXPECTED" for c in cl_drop), f"dropped foreign object missed: {cl_drop}"
 
 
+def test_main_object_bank_strips_table_and_ignores_distractors():
+    """0-region teach keeps only foreground picked/placed main-object patches (no bare table),
+    so --ignore-distractors skips a shadowed/nudged tabletop distractor while still catching the main object."""
+    rng7 = np.random.default_rng(31)
+    u = lambda: unit(rng7.normal(size=D))
+    TABLE, MAIN_OBJ, AIRPOD, AIRPOD_SHADOW = u(), u(), u(), unit(0.85 * u() + 0.15 * u())
+    ones = np.ones((G, G), bool)
+
+    def mk_zero_zone(src_rc, dst_rc, distractor=False, nudge_distractor=False, leave_main=False):
+        S = np.tile(TABLE, (G, G, 1)).astype(np.float32)
+        E = np.tile(TABLE, (G, G, 1)).astype(np.float32)
+        sr, sc = src_rc
+        dr, dc = dst_rc
+        S[sr:sr + 3, sc:sc + 3] = MAIN_OBJ
+        if leave_main:
+            E[sr:sr + 3, sc:sc + 3] = MAIN_OBJ
+        else:
+            E[dr:dr + 3, dc:dc + 3] = MAIN_OBJ
+        if distractor:
+            S[6:10, 6:10] = AIRPOD
+            E[6:10, 6:10] = AIRPOD_SHADOW if nudge_distractor else AIRPOD
+        img = np.full((64, 64, 3), (220, 220, 220), np.uint8)
+        ch = (1.0 - (S * E).sum(-1)).astype(np.float32)
+        return dict(S=S, E=E, valid_s=ones, valid_e=ones, change=ch, reach=ones, start_img=img, end_img=img)
+
+    # 4 demos with 4 disjoint landing spots -> 0 fixed end-state regions
+    demos = [
+        mk_zero_zone((14, 10), (20, 20)),
+        mk_zero_zone((14, 14), (24, 24)),
+        mk_zero_zone((18, 10), (20, 26)),
+        mk_zero_zone((18, 14), (26, 20)),
+    ]
+    model = T.teach(demos, log=None)
+    tb = model["task_obj_bank"].astype(np.float32)
+    assert len(tb) > 0
+    # Verify bare table was stripped out of the main-object bank
+    assert float((tb @ TABLE).max()) < 0.78
+    assert float((tb @ MAIN_OBJ).max()) > 0.95
+
+    # 1) Main object placed + shadowed/nudged distractor at start -> PASS with --ignore-distractors
+    ev_dist = mk_zero_zone((14, 10), (20, 20), distractor=True, nudge_distractor=True, leave_main=False)
+    assert not any(c["kind"] == "UNEXPECTED" for c in T.check(model, ev_dist, ignore_distractors=True))
+
+    # 2) Main object left unpicked on table + distractor -> STILL FAILS on main object
+    ev_fail = mk_zero_zone((14, 10), (20, 20), distractor=True, leave_main=True)
+    assert any(c["kind"] == "UNEXPECTED" for c in T.check(model, ev_fail, ignore_distractors=True))
+
+

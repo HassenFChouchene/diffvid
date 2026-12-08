@@ -194,6 +194,17 @@ def estimate_robot_cover(frames, grid=16, log=None, return_keyframes=False):
     masks, raw_masks = [], []
     f0, m0 = frames[kf_idx[0]].astype(np.int16), None
 
+    kf_arr = np.stack(kf_imgs, axis=0).astype(np.int16)
+    n_kf = len(kf_imgs)
+
+    def _is_static_object(mask: np.ndarray, cur_img: np.ndarray) -> bool:
+        """True if `mask` stays visually unchanged across >=75% of keyframes (stationary tabletop object, not moving arm)."""
+        if n_kf < 4 or int(mask.sum()) < 20:
+            return False
+        cur_p = cur_img[mask].astype(np.int16)
+        diffs = np.abs(kf_arr[:, mask] - cur_p[None, :, :]).mean(axis=(1, 2))
+        return float((diffs < 10.0).mean()) >= 0.75
+
     for k, img, cands in zip(kf_idx, kf_imgs, frame_cands):
         kept = [bx for sc, bx in cands if sc >= score_thr][:4]
         rmask = np.zeros((h, w), dtype=bool)
@@ -209,6 +220,8 @@ def estimate_robot_cover(frames, grid=16, log=None, return_keyframes=False):
                 got_any = False
                 for mi in np.argsort(-ious[bi].numpy()):
                     m = pm[bi, mi].numpy() > 0
+                    if _is_static_object(m, img):
+                        continue
                     if m0 is not None and _scene_like_frame0(m, img, f0, m0):
                         continue
                     if m0 is not None:

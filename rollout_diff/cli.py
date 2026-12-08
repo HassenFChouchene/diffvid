@@ -225,6 +225,9 @@ def main(argv=None):
     if argv and argv[0] in ("teach", "check"):         # learn the task from good runs, then check any run
         from . import teach
         return (teach.main_teach if argv[0] == "teach" else teach.main_check)(argv[1:])
+    if argv and argv[0] == "watch":                    # live fixed-camera workcell QA & cycle monitor
+        from . import watch
+        return watch.main_watch(argv[1:])
     ap = argparse.ArgumentParser(
         prog="rollout-diff",
         description="Compare robot runs on video and see what went differently.",
@@ -233,6 +236,7 @@ def main(argv=None):
             "commands:\n"
             "  rollout-diff teach GOOD... --out task.teach         learn a task from a few good runs\n"
             "  rollout-diff check task.teach RUNS... --out c.html  check new runs against a taught task\n"
+            "  rollout-diff watch task.teach --source 0            live fixed-camera workcell QA & HMI\n"
             "  rollout-diff batch A B --out dashboard/             compare two folders or datasets\n"
             "  rollout-diff calibrate REF GOOD... --out f.json     calibrate two-video timing thresholds\n"
             "  rollout-diff A B --world-diff --out report.html     compare just two runs directly\n"
