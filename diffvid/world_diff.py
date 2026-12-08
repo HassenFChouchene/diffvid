@@ -1,4 +1,4 @@
-"""Compatibility shim: the world diff lives in rollout_diff/world/ (config, models, plates, changes, match,
+"""Compatibility shim: the world diff lives in diffvid/world/ (config, models, plates, changes, match,
 compare, track). Everything is re-exported here so the CLI, spot.py, the benches and the tests keep working."""
 from .world.changes import _cell_lab_and_edges, extract_world_changes  # noqa: F401
 from .world.compare import _camera_motion_score, _median_edge_kept, compare_world, moving_camera  # noqa: F401

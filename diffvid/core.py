@@ -1,4 +1,4 @@
-"""rollout-diff core: read runs, fingerprint frames, line two runs up in time, label the differences.
+"""diffvid core: read runs, fingerprint frames, line two runs up in time, label the differences.
 
 A run is either a video file ("run.mp4") or one episode of a LeRobot v3 dataset folder ("folder#7").
 """
@@ -698,7 +698,7 @@ def compare(fa, fb, fps=10, fp="global", alike=None, idle=None, spatial=True,
     start_diff = max(start_mean, start_glob)
     start_warn = (
         f"Start scenes differ (frame-0 patch mean {start_mean:.2f}, global {start_glob:.2f}) — "
-        "runs appear to have different starting layouts; rollout-diff works best on same-scene pairs."
+        "runs appear to have different starting layouts; diffvid works best on same-scene pairs."
     ) if (start_mean >= START_SCENE_MEAN_THR or start_glob >= START_SCENE_GLOBAL_THR) else None
     _log(f"  fingerprints ready (start-scene diff {start_diff:.2f})")
     if fp == "residual":

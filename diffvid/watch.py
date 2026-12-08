@@ -1,4 +1,4 @@
-"""Live fixed-camera workcell QA & cycle monitor for rollout-diff.
+"""Live fixed-camera workcell QA & cycle monitor for diffvid.
 
 Watches a USB webcam, RTSP camera, folder of MP4s, or Hugging Face LeRobot dataset stream,
 automatically segments each work cycle (IDLE -> ACTIVE -> SETTLED), checks it against a taught
@@ -6,9 +6,9 @@ automatically segments each work cycle (IDLE -> ACTIVE -> SETTLED), checks it ag
 and optionally POSTs PASS/FAIL alerts to a webhook (PLC / robot controller / Slack / ERP).
 
 Usage:
-    rollout-diff watch task.teach --source 0 --port 8080
-    rollout-diff watch task.teach --source rtsp://cam/stream --webhook http://plc/hook
-    rollout-diff watch task.teach --source Mazytomo/eval_act_so101_test --cam phone --episodes 0-4
+    diffvid watch task.teach --source 0 --port 8080
+    diffvid watch task.teach --source rtsp://cam/stream --webhook http://plc/hook
+    diffvid watch task.teach --source Mazytomo/eval_act_so101_test --cam phone --episodes 0-4
 """
 from __future__ import annotations
 
@@ -188,7 +188,7 @@ def _post_webhook(url: str, payload: dict, log=print) -> None:
             req = urllib.request.Request(
                 url,
                 data=body,
-                headers={"Content-Type": "application/json", "User-Agent": "rollout-diff-watch/1.0"},
+                headers={"Content-Type": "application/json", "User-Agent": "diffvid-watch/1.0"},
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=5.0) as resp:
@@ -450,7 +450,7 @@ class WatchSession:
 # ---------------------------------------------------------------- Operator HMI HTTP server
 _HMI_HTML = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>rollout-diff watch — Live Workcell QA</title>
+<title>diffvid watch — Live Workcell QA</title>
 <style>
 :root{--bg:#0d1016;--card:#151a24;--bdr:#242c3c;--fg:#e8edf5;--mut:#8d99ae;--ok:#22c55e;--bad:#ef4444;--warn:#f59e0b;--acc:#3b82f6}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -719,7 +719,7 @@ def _stream_recorded_runs(
 
 def main_watch(argv=None) -> int:
     ap = argparse.ArgumentParser(
-        prog="rollout-diff watch",
+        prog="diffvid watch",
         description="Live fixed-camera workcell QA & cycle monitor with web dashboard and webhook alerts.",
     )
     ap.add_argument("model", help="path to taught .teach file")

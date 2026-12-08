@@ -20,8 +20,8 @@ DS = ROOT / "data" / "svla_so101_pickplace"
 
 
 # ---------------------------------------------------------------- the proven functions live in the package
-from rollout_diff import core
-from rollout_diff.core import dtw, fingerprints, group_hunks, label, residual_fp, trim_idle  # noqa: F401
+from diffvid import core
+from diffvid.core import dtw, fingerprints, group_hunks, label, residual_fp, trim_idle  # noqa: F401
 
 
 def episode_frames(ep, fps=10, size=224, root=DS, cam="side"):

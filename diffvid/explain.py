@@ -1,11 +1,11 @@
 """Optional grounded VLM explanation layer (`--explain`, 100% Apache-2.0 compatible).
 
-Pure-vision `rollout-diff` stays strictly in charge of DTW time sync, robot masking, spatial/object
+Pure-vision `diffvid` stays strictly in charge of DTW time sync, robot masking, spatial/object
 diffing, and exact timestamps. When `--explain` is enabled, this module acts as a visual microscope
 and temporal locator for a local open-weight VLM (Ollama / vLLM / Hugging Face Qwen2.5-VL):
 
   1. Image 1 — Clean Start & End Overview (`A Start | B Start` over `A End | B End`, zero clutter).
-  2. Image 2 — B-Only 6-Frame Anomaly Filmstrip (`B 0.0s`, 4 dense frames right across rollout-diff's
+  2. Image 2 — B-Only 6-Frame Anomaly Filmstrip (`B 0.0s`, 4 dense frames right across diffvid's
      flagged mid-run divergence / slowdown window, and `B end`) — keeping B visually isolated from A
      so small 7B VLMs never blend A's success into B's failure and actually see drops/knocks unfold.
   3. Images 3+ — 2x Zoomed Side-by-Side Diff Crops (`A end crop | B end crop`) for each detected
@@ -405,7 +405,7 @@ def _call_openai_compat(panels_rgb, prompt, model, base_url, api_key=None, max_t
     }
     url = base_url.rstrip("/") + "/chat/completions"
     headers = {"Content-Type": "application/json"}
-    key = api_key or os.environ.get("OPENAI_API_KEY") or os.environ.get("ROLLOUT_DIFF_VLM_KEY")
+    key = api_key or os.environ.get("OPENAI_API_KEY") or os.environ.get("DIFFVID_VLM_KEY")
     if key:
         headers["Authorization"] = f"Bearer {key}"
     elif "127.0.0.1" in base_url or "localhost" in base_url:
@@ -503,7 +503,7 @@ def explain_diff(res, fa, fb, shown, *, backend="auto", model=None, url=None, ap
         (dd / "prompt.txt").write_text(prompt, encoding="utf-8")
 
     chosen_backend = backend
-    chosen_url = url or os.environ.get("ROLLOUT_DIFF_VLM_URL")
+    chosen_url = url or os.environ.get("DIFFVID_VLM_URL")
     ollama_url = _default_ollama_url()
     if chosen_backend == "auto":
         if chosen_url:
@@ -516,12 +516,12 @@ def explain_diff(res, fa, fb, shown, *, backend="auto", model=None, url=None, ap
 
     if chosen_backend == "openai":
         chosen_url = chosen_url or ollama_url
-        chosen_model = model or os.environ.get("ROLLOUT_DIFF_VLM_MODEL") or DEFAULT_OLLAMA_MODEL
+        chosen_model = model or os.environ.get("DIFFVID_VLM_MODEL") or DEFAULT_OLLAMA_MODEL
         _log(f"Stage: generating VLM explanation via {chosen_url} ({chosen_model}, {len(panels)} focused image(s)) ...")
         raw = _call_openai_compat(panels, prompt, model=chosen_model, base_url=chosen_url,
                                   api_key=api_key, max_tokens=max_tokens)
     elif chosen_backend == "hf":
-        chosen_model = model or os.environ.get("ROLLOUT_DIFF_VLM_MODEL") or DEFAULT_HF_MODEL
+        chosen_model = model or os.environ.get("DIFFVID_VLM_MODEL") or DEFAULT_HF_MODEL
         q_note = ", 4-bit" if load_4bit else ""
         _log(f"Stage: generating VLM explanation locally via HF ({chosen_model}{q_note}, {len(panels)} focused image(s)) ...")
         raw = _call_hf_local(panels, prompt, model_id=chosen_model, load_4bit=load_4bit, max_tokens=max_tokens)

@@ -1,2 +1,2 @@
 gradio>=5.0
-diffvid[world]>=1.0.1
+diffvid[world]>=1.1.0

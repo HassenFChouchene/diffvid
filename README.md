@@ -1,8 +1,8 @@
 <div align="center">
 
-# rollout-diff
+# diffvid
 
-Compare robot runs on video and see what went differently.
+See where a new policy checkpoint behaves differently from your good runs: on every eval run, from a fixed camera, with no labels and no VLM.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/HassenFChouchene/diffvid/blob/main/LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab)
@@ -17,12 +17,14 @@ Compare robot runs on video and see what went differently.
 </div>
 
 You have a robot with a fixed camera and a few runs where the job went right.
-rollout-diff learns from those runs and then checks new ones, for example the rollouts of a new policy checkpoint.
+diffvid learns from those runs and then checks new ones, for example the rollouts of a new policy checkpoint.
 For each run it tells you what ended up different and when: something left on the table, a cup in the wrong bin,
 an object still in the gripper, a step that took 4 s longer.
 
 It doesn't know what a cup is. It points at the spot and the second, and the HTML report shows you the frames.
-There is no VLM and nothing to train. The models (DINOv2, Grounding DINO, SAM 2.1) are Apache-2.0 and run on your own GPU.
+There is no VLM and nothing to train. The models (DINOv2, Grounding DINO, SAM 2.1) are Apache-2.0.
+
+**Everything runs on your own GPU: your videos never leave your machine.**
 
 ## Install
 
@@ -34,10 +36,16 @@ pip install "diffvid[world]"
 pip install "diffvid[world] @ git+https://github.com/HassenFChouchene/diffvid.git"
 ```
 
-The package is called `diffvid`; the command it installs is `rollout-diff`.
+The command is `diffvid` (the old name `rollout-diff` still works).
+
+Try it on two public runs from the Hugging Face Hub, then open `report.html`:
+
+```bash
+diffvid "lerobot/svla_so101_pickplace#0" "lerobot/svla_so101_pickplace#12" --world-diff --out report.html
+```
 
 > **Windows (NVIDIA GPU):** `pip install torch` on Windows installs the CPU-only build by default.
-> Install CUDA PyTorch first (otherwise runs will be very slow; `rollout-diff` warns if it detects CPU-only PyTorch):
+> Install CUDA PyTorch first (otherwise runs will be very slow; `diffvid` warns if it detects CPU-only PyTorch):
 > ```bash
 > pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 > ```
@@ -46,10 +54,10 @@ The package is called `diffvid`; the command it installs is `rollout-diff`.
 
 ```bash
 # learn the task from a few good runs
-rollout-diff teach good_runs/ --out task.teach
+diffvid teach good_runs/ --out task.teach
 
 # check new runs against it
-rollout-diff check task.teach eval_runs/ --out check.html --json check.json
+diffvid check task.teach eval_runs/ --out check.html --json check.json
 ```
 
 This is the output for the run in the GIF above (taught from 5 good runs, with `--objects`):
@@ -67,7 +75,7 @@ Some things to know:
 - 3 to 5 good runs are enough to start. The timing checks need at least 4.
 - A run can be an mp4, a folder of mp4s, or a LeRobot dataset, local or on the Hugging Face Hub
   (`--episodes 0-19` picks the episodes; default is the first 5).
-  `--cam` is optional: leave it out and `rollout-diff` picks a fixed (non-wrist) camera automatically and prints all available camera names so you can switch with `--cam <name>`.
+  `--cam` is optional: leave it out and `diffvid` picks a fixed (non-wrist) camera automatically and prints all available camera names so you can switch with `--cam <name>`.
 - If `teach` reports `0 fixed end-state region(s)`, that is normal when objects return to their start spot or end in varying places — `check` still watches the workspace for `UNEXPECTED` leftovers and timing shifts.
 - Every run gets PASS or FAIL and its own HTML report with both videos playing in sync.
   The exit code is 1 when a run fails, so you can use it in CI.
@@ -105,7 +113,7 @@ The glasses runs come from a dataset that was not used while building the tool.
 
 ## How well it works
 
-One setting for all tasks, measured on an NVIDIA L4 with `experiments/check_eval.py`.
+One setting for all tasks, measured with version 1.0.1 on an NVIDIA L4 with `experiments/check_eval.py`.
 Tasks marked *dev* were used while building the rules, so treat them as less fair.
 The two blind sets were run once, with no changes afterwards.
 
@@ -171,10 +179,10 @@ With `--objects`, SAM 2.1 video follows each moved object forwards and backwards
 Without teaching, you can compare one good run with one new run:
 
 ```bash
-rollout-diff good.mp4 new.mp4 --world-diff --out report.html
-rollout-diff good.mp4 new.mp4 --world-diff --also good2.mp4 good3.mp4 --out report.html   # more good runs, fewer false alarms
-rollout-diff "lerobot/svla_so101_pickplace#0" "lerobot/svla_so101_pickplace#12" --world-diff --out report.html
-rollout-diff batch ckpt10k/ ckpt20k/ --episodes 0-19 --pair start --out dashboard/ --markdown summary.md
+diffvid good.mp4 new.mp4 --world-diff --out report.html
+diffvid good.mp4 new.mp4 --world-diff --also good2.mp4 good3.mp4 --out report.html   # more good runs, fewer false alarms
+diffvid "lerobot/svla_so101_pickplace#0" "lerobot/svla_so101_pickplace#12" --world-diff --out report.html
+diffvid batch ckpt10k/ ckpt20k/ --episodes 0-19 --pair start --out dashboard/ --markdown summary.md
 ```
 
 This mode reports `MISSING OUTCOME`, `EXTRA CHANGE`, `WRONG PLACE`, `OBJECT LOST`, `OBJECT DIFF`, `END DIFF`, `ARM DIFF`
@@ -184,7 +192,7 @@ It warns when the two runs don't start from the same scene. `batch` writes a das
 From Python:
 
 ```python
-import rollout_diff as rd
+import diffvid as rd
 
 d = rd.diff("good.mp4", "new.mp4", world_diff=True)
 print(d.items)
@@ -192,7 +200,7 @@ d.save_html("report.html")
 d.save_video("diff.gif")
 ```
 
-`rollout-diff --help`, `rollout-diff teach --help` and `rollout-diff check --help` list all options.
+`diffvid --help`, `diffvid teach --help` and `diffvid check --help` list all options.
 
 ## Limits
 
@@ -215,12 +223,22 @@ ViFailback and MolmoAct; check their licences before reusing those videos.
 
 Models: DINOv2, Grounding DINO tiny, SAM 2.1 small and LocoTrack-S, all Apache-2.0.
 
+## For teams
+
+If you train robot policies and want to know what changed between checkpoints:
+
+- **Pilot:** we run diffvid on your evaluation videos and report where and when the new checkpoint differs.
+- **Setup:** help with `teach`, `check` and `batch` on your own cell and cameras.
+- **Support:** fixes and tuning for your tasks.
+
+Get in touch through the contact links on [the author's GitHub profile](https://github.com/HassenFChouchene).
+
 ## Citation
 
 ```bibtex
-@software{chouchene2026rolloutdiff,
+@software{chouchene2026diffvid,
   author  = {Chouchene, Hassen F.},
-  title   = {rollout-diff: A git diff for robot runs},
+  title   = {diffvid: A git diff for robot runs},
   year    = {2026},
   url     = {https://github.com/HassenFChouchene/diffvid},
   license = {Apache-2.0}

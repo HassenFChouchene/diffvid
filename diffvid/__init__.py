@@ -1,7 +1,7 @@
-"""rollout-diff: A git diff for robot runs.
+"""diffvid: A git diff for robot runs.
 
 Quick 3-line Python API:
-    import rollout_diff as rd
+    import diffvid as rd
     d = rd.diff("good.mp4", "new.mp4", world_diff=True)
     d.save_html("report.html")   # or d.save_video("diff.mp4") / d.save_video("diff.gif")
 """
@@ -16,11 +16,11 @@ _os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")   # keep CLI output 
 _warnings.filterwarnings("ignore", message=r"Failed to find CUDA\.", category=UserWarning)
 _warnings.filterwarnings("ignore", message=r"xFormers is not available.*", category=UserWarning)
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 
 
 class DiffResult:
-    """User-friendly result object returned by `rollout_diff.diff(...)`."""
+    """User-friendly result object returned by `diffvid.diff(...)`."""
 
     def __init__(self, raw, fa, fb, name_a, name_b, shown, verdict, badge, note="", min_s=1.0, gated=False):
         self.raw = raw
@@ -85,7 +85,7 @@ class DiffResult:
             p.write_text(_json.dumps(payload, indent=1, default=float), encoding="utf-8")
         return payload
 
-    def log_wandb(self, run=None, prefix="rollout_diff", include_html=True):
+    def log_wandb(self, run=None, prefix="diffvid", include_html=True):
         """Log diff counts, active-time delta, and (optionally) the interactive HTML report to Weights & Biases."""
         try:
             import wandb

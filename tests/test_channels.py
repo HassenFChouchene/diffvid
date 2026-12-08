@@ -1,9 +1,9 @@
 """Fast CPU unit tests for OBJECT DIFF and ARM DIFF channels."""
 import numpy as np
 
-from rollout_diff.arm_diff import compare_arms
-from rollout_diff.object_diff import _summarize_track, compare_objects, merge_channel_items
-from rollout_diff.report import diff_badge, summary
+from diffvid.arm_diff import compare_arms
+from diffvid.object_diff import _summarize_track, compare_objects, merge_channel_items
+from diffvid.report import diff_badge, summary
 
 
 def test_arm_diff_catches_divergent_path_and_ignores_small_wobble():

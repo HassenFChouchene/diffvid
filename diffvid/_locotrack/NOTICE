@@ -1,4 +1,4 @@
-LocoTrack PyTorch model (rollout_diff/_locotrack/)
+LocoTrack PyTorch model (diffvid/_locotrack/)
 Adapted from https://github.com/cvlab-kaist/locotrack (Cho et al., ECCV 2024)
 and DeepMind TAPIR (Copyright 2024 DeepMind Technologies Limited).
 Licensed under the Apache License, Version 2.0.

@@ -5,8 +5,8 @@
 """
 import numpy as np
 
-from rollout_diff.object_diff import compare_objects
-from rollout_diff.robot_mask import _keyframe_indices, _propagate_keyframes_to_grid, _strip_static_bg_bleed
+from diffvid.object_diff import compare_objects
+from diffvid.robot_mask import _keyframe_indices, _propagate_keyframes_to_grid, _strip_static_bg_bleed
 
 
 def test_object_centric_rescue_catches_shifted_start_unmoved_object_only():

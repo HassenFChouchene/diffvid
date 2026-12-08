@@ -1,4 +1,4 @@
-"""Export LeRobot episodes as plain mp4 files (one file per run), to use rollout-diff like on any video.
+"""Export LeRobot episodes as plain mp4 files (one file per run), to use diffvid like on any video.
 
     python experiments/export_mp4.py data/spin/so101-spinning-table-success-head-wrist head ok data/spin/mp4
     python experiments/export_mp4.py data/spin/so101-spinning-table-failures head fail data/spin/mp4
@@ -10,7 +10,7 @@ from pathlib import Path
 import cv2
 import pandas as pd
 
-from rollout_diff.core import episode_frames
+from diffvid.core import episode_frames
 
 root, cam, tag, out = sys.argv[1:5]
 out = Path(out)

@@ -1,4 +1,4 @@
-"""Hugging Face Space (Gradio) web app for rollout-diff.
+"""Hugging Face Space (Gradio) web app for diffvid.
 
 - Pre-computed examples open instantly with zero GPU usage (loaded from local docs/demo/ or fetched once
   from GitHub raw URL at startup).
@@ -25,7 +25,7 @@ EXAMPLES = {
     "Blind good run — PASS, 0 failures (kantine/piling_glasses)": "v1_glasses_good_pass.html",
 }
 
-_DEMO_CACHE = Path(tempfile.gettempdir()) / "rollout_diff_space_demos"
+_DEMO_CACHE = Path(tempfile.gettempdir()) / "diffvid_space_demos"
 
 
 def video_duration_s(path):
@@ -54,7 +54,7 @@ def validate_uploads(path_a, path_b, max_seconds=MAX_VIDEO_SECONDS):
 
 
 def report_iframe(html_text, height=940):
-    """Wrap a self-contained rollout-diff HTML report in a sandboxed iframe so its JS player runs in Gradio."""
+    """Wrap a self-contained diffvid HTML report in a sandboxed iframe so its JS player runs in Gradio."""
     escaped = html_lib.escape(html_text, quote=True)
     return (
         f'<iframe srcdoc="{escaped}" sandbox="allow-scripts allow-same-origin" '
@@ -87,14 +87,14 @@ except ImportError:
 
 @_gpu
 def _run_diff_gpu(path_a, path_b, mode, fps=10):
-    from rollout_diff.core import compare, load_run
-    from rollout_diff.report import diff_badge, summary, write_html
+    from diffvid.core import compare, load_run
+    from diffvid.report import diff_badge, summary, write_html
 
     fa = load_run(path_a, fps=fps)
     fb = load_run(path_b, fps=fps)
     use_world = mode.startswith("World diff")
     if use_world:
-        from rollout_diff import world_diff
+        from diffvid import world_diff
         res = compare(fa, fb, fps=fps, spatial=False)
         res["spatial"] = world_diff.spot_world(fa, fb, res)
         res["spatial_items"] = res["spatial"]["items"]
@@ -103,8 +103,8 @@ def _run_diff_gpu(path_a, path_b, mode, fps=10):
         res = compare(fa, fb, fps=fps, spatial=True)
         note = "fast spatial + timing diff (no robot cut-out)"
 
-    out_dir = Path(tempfile.mkdtemp(prefix="rollout_diff_"))
-    out_html = out_dir / "rollout_diff_report.html"
+    out_dir = Path(tempfile.mkdtemp(prefix="diffvid_"))
+    out_html = out_dir / "diffvid_report.html"
     write_html(res, fa, fb, str(out_html), Path(path_a).name, Path(path_b).name, floor_note=note, gated=False)
     shown, verdict = summary(res)
     badge, _ = diff_badge(shown, gated=False, verdict=verdict)
@@ -126,9 +126,9 @@ def run_live(video_a, video_b, mode):
 def build_app():
     import gradio as gr
 
-    with gr.Blocks(title="rollout-diff — A git diff for robot runs") as demo:
+    with gr.Blocks(title="diffvid — A git diff for robot runs") as demo:
         gr.Markdown(
-            "# rollout-diff — A git diff for robot runs\n"
+            "# diffvid — A git diff for robot runs\n"
             "Two fixed-camera videos of the **same robot job in the same start scene** in -> "
             "**where and when** they differ out. No VLM, no training, Apache-2.0.\n\n"
             "[GitHub](https://github.com/HassenFChouchene/diffvid) · `pip install \"diffvid[world]\"`"

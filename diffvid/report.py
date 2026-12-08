@@ -200,7 +200,7 @@ def write_html(res, fa, fb, out, name_a, name_b, min_s=1.0, floor_items=None, fl
     act_note = f" (active {act_a:.1f} s &rarr; {act_b:.1f} s, {act_d:+.1f} s)" if (sa > 0 or sb > 0 or ea < res["len_a"] or eb < res["len_b"]) else ""
     warn_msg = res.get("start_scene_warning")
     warn_html = f'<div class="warn-banner"><b>Warning:</b> {html.escape(str(warn_msg))}</div>' if warn_msg else ""
-    page = TEMPLATE.replace("__DATA__", json.dumps(data)).replace("__TITLE__", "rollout-diff report") \
+    page = TEMPLATE.replace("__DATA__", json.dumps(data)).replace("__TITLE__", "diffvid report") \
         .replace("__A__", html.escape(str(name_a))).replace("__B__", html.escape(str(name_b))) \
         .replace("__VERDICT__", badge_txt).replace("__VCLASS__", badge_cls) \
         .replace("__WARN__", warn_html) \
@@ -277,7 +277,7 @@ input[type=range] { flex:1; min-width:160px; }
 </style></head>
 <body><main>
 <section class="card">
-  <h1>rollout-diff <span class="verdict __VCLASS__">__VERDICT__</span></h1>
+  <h1>diffvid <span class="verdict __VCLASS__">__VERDICT__</span></h1>
   <div class="muted">A: __A__ &middot; B: __B__<br>__LENS__</div>
   __WARN__
   <ul class="items" id="items"></ul>

@@ -1,4 +1,4 @@
-"""Teach once from good runs, then check every new run (`rollout-diff teach` / `rollout-diff check`).
+"""Teach once from good runs, then check every new run (`diffvid teach` / `diffvid check`).
 
 No VLM, no per-task rules, no fixed object lists. Everything is learnt from good runs of the task:
   - robot-free start / end pictures of each run (Grounding DINO + SAM 2.1 robot cut-out, or --mask-model),
@@ -1314,7 +1314,7 @@ def write_report(model, results, out):
         cards.append(f"<section class='card {state}'><h2>{H.escape(r['name'])} <span class=tag>{tag}</span>{link}</h2>"
                      f"<div class=row>{img}<ul>{items}</ul></div></section>")
     page = f"""<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>rollout-diff check</title><style>
+<title>diffvid check</title><style>
 :root{{--bg:#f5f6f8;--card:#fff;--ink:#17202a;--muted:#5c6773;--line:#d9dee4}}
 @media (prefers-color-scheme:dark){{:root{{--bg:#11151b;--card:#1a2029;--ink:#e6ebf0;--muted:#97a3b1;--line:#2c3644}}}}
 body{{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,Segoe UI,sans-serif}}
@@ -1327,7 +1327,7 @@ h1{{font-size:20px;margin:0}} h2{{font-size:15px;margin:0 0 8px;word-break:break
 ul{{margin:0;padding-left:18px;flex:1;min-width:240px}} li{{margin:4px 0}} .ev{{color:var(--muted);font-size:12.5px}}
 .ok{{color:#16a34a;list-style:none}} .tag{{font-weight:400;color:var(--muted);font-size:12.5px}} .muted{{color:var(--muted)}}
 </style></head><body><main>
-<section class=card><h1>rollout-diff check</h1><div class=muted>{H.escape(meta.get('task') or '')}</div>
+<section class=card><h1>diffvid check</h1><div class=muted>{H.escape(meta.get('task') or '')}</div>
 <p>Taught from {meta['n_runs']} good runs. The white outline is the workspace (where the arm reaches or things change in good runs); nothing outside it is reported. Task regions found:</p><ul>{zl}</ul>
 {(f"<p>Normal active time {min(meta['timing']['active']):.1f}-{max(meta['timing']['active']):.1f} s; speed of every part "
   f"and mid-run look learnt against {H.escape(meta['timing']['ref'])}.</p>") if meta.get('timing') else
@@ -1381,7 +1381,7 @@ def _mask(args):
 
 
 def main_teach(argv):
-    ap = _args("rollout-diff teach", lambda ap: (
+    ap = _args("diffvid teach", lambda ap: (
         ap.add_argument("good", nargs="+", help="good runs: videos, a folder of videos, or a LeRobot dataset"),
         ap.add_argument("--out", required=True, help="taught model file, e.g. my_task.teach"),
         ap.add_argument("--objects", action="store_true", help=OBJECTS_HELP),
@@ -1439,8 +1439,8 @@ def main_teach(argv):
 
 
 def main_check(argv):
-    ap = _args("rollout-diff check", lambda ap: (
-        ap.add_argument("model", help="file written by 'rollout-diff teach'"),
+    ap = _args("diffvid check", lambda ap: (
+        ap.add_argument("model", help="file written by 'diffvid teach'"),
         ap.add_argument("runs", nargs="+", help="runs to check: videos, a folder of videos, or a LeRobot dataset"),
         ap.add_argument("--out", default="check.html",
                         help="HTML report: the video report for one run; a summary linking one video report per run for several"),
@@ -1459,7 +1459,7 @@ def main_check(argv):
     cam = args.cam if args.cam is not None else model["meta"].get("cam")
     if args.objects and not model["meta"].get("objects"):
         print(f"note: --objects ignored because {args.model} was taught without --objects; "
-              "re-run 'rollout-diff teach ... --objects' first to enable SAM 2.1 tracking.", flush=True)
+              "re-run 'diffvid teach ... --objects' first to enable SAM 2.1 tracking.", flush=True)
     runs = expand_runs(args.runs, args.episodes)
     mm = _mask(args)
     out, single = Path(args.out), len(runs) == 1

@@ -1,4 +1,4 @@
-"""Batch comparison & checkpoint dashboard (`rollout-diff batch`).
+"""Batch comparison & checkpoint dashboard (`diffvid batch`).
 
 Compares many video pairs in one run — either:
   1. One reference run vs a folder of evaluation runs (`good.mp4 eval_dir/`)
@@ -314,7 +314,7 @@ def conclusion(records, stats):
 def format_markdown(records, stats, name_a, name_b, gated=False, note=""):
     """Render a clean GitHub-Flavored Markdown summary table (PR-comment ready)."""
     lines = [
-        f"## rollout-diff batch summary (`{name_a}` → `{name_b}`)",
+        f"## diffvid batch summary (`{name_a}` → `{name_b}`)",
         "",
         "**Conclusion:** " + " ".join(conclusion(records, stats)),
         "",
@@ -413,7 +413,7 @@ def run_batch(pairs, out_dir, name_a="", name_b="", fps=10, cam="side", fp="glob
               robot=None, change_model=None, match_model=None, also=None,
               min_s=1.0, gated=False, note="", floor=None, reports="all", log=print):
     """Execute a full batch comparison, writing per-episode HTML reports + `index.html` + `summary.md/json`.
-    `floor`: a `rollout-diff calibrate` result; adds its timing check and PASS/FAIL. `reports="diff"`: write
+    `floor`: a `diffvid calibrate` result; adds its timing check and PASS/FAIL. `reports="diff"`: write
     per-episode reports only for pairs with differences. Pairs with a `skip` reason are listed, not compared."""
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
@@ -530,7 +530,7 @@ def run_batch(pairs, out_dir, name_a="", name_b="", fps=10, cam="side", fp="glob
 
 DASHBOARD_TEMPLATE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>rollout-diff batch dashboard</title>
+<title>diffvid batch dashboard</title>
 <style>
 :root { --bg:#f4f6f9; --card:#fff; --ink:#16202a; --muted:#5d6b78; --line:#d5dce3; --accent:#e11d48; --ok:#15803d; --warn:#d97706; }
 @media (prefers-color-scheme: dark) { :root { --bg:#11151b; --card:#1a2029; --ink:#e6ebf0; --muted:#94a3b8; --line:#2b3544; --accent:#fb7185; --ok:#22c55e; --warn:#f59e0b; } }
@@ -572,7 +572,7 @@ tr.row:hover { background:var(--bg); }
 </style></head>
 <body><main>
 <section class="card">
-  <h1>rollout-diff batch <span class="badge __BCLASS__">__BADGE__</span></h1>
+  <h1>diffvid batch <span class="badge __BCLASS__">__BADGE__</span></h1>
   <div class="muted">__META__</div>
 </section>
 <section class="card"><div class="kpi-lbl" style="margin-bottom:6px">Conclusion</div><ul class="concl">__CONCLUSION__</ul></section>

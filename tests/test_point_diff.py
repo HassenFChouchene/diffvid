@@ -1,8 +1,8 @@
 """Fast CPU unit tests for LocoTrack-S point-tracking enrichment and HTML trajectory overlays."""
 import numpy as np
 
-from rollout_diff.point_diff import enrich_object_diffs, summarize_box_tracks
-from rollout_diff.report import write_html
+from diffvid.point_diff import enrich_object_diffs, summarize_box_tracks
+from diffvid.report import write_html
 
 
 def test_summarize_box_tracks_distinguishes_clean_move_fumble_and_stationary():
@@ -40,7 +40,7 @@ def test_summarize_box_tracks_distinguishes_clean_move_fumble_and_stationary():
 
 def test_enrich_object_diffs_and_html_track_overlay(monkeypatch, tmp_path):
     """enrich_object_diffs adds plain-English motion text and track polyline; write_html embeds track safely."""
-    import rollout_diff.point_diff as pd_mod
+    import diffvid.point_diff as pd_mod
 
     def fake_track(frames, q_txy, rob=None, max_frames=64, model_pair=None):
         P, T = len(q_txy), 12

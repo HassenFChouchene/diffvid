@@ -4,15 +4,15 @@
     python experiments/object_eval.py REF RUN [RUN ...] --object "red cube" --cam overhead     (any runs)
 
 Good runs must not get an OBJECT item (false alarms); failures (names containing 'fail') should. Detector boxes are cached in
-data/cache/objects/, so the picking rules in rollout_diff/objects.py can be changed and re-checked quickly.
+data/cache/objects/, so the picking rules in diffvid/objects.py can be changed and re-checked quickly.
 """
 import argparse
 import glob
 import pickle
 from pathlib import Path
 
-from rollout_diff import objects
-from rollout_diff.core import load_run
+from diffvid import objects
+from diffvid.core import load_run
 
 CACHE = Path(__file__).resolve().parent.parent / "data/cache/objects"
 NAMES = {}                                  # id(frames) -> run name, for the cache

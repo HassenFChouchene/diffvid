@@ -1,15 +1,15 @@
-"""Fast CPU unit tests for grounded optional VLM explanation v2 (`rollout_diff/explain.py`)."""
+"""Fast CPU unit tests for grounded optional VLM explanation v2 (`diffvid/explain.py`)."""
 import json
 import numpy as np
 
-from rollout_diff.explain import (
+from diffvid.explain import (
     _default_ollama_url,
     build_explain_panels,
     build_explain_prompt,
     explain_diff,
     parse_vlm_response,
 )
-from rollout_diff.report import write_html
+from diffvid.report import write_html
 
 
 def _sample_run():
@@ -80,7 +80,7 @@ def test_parse_vlm_response_v2_schema_and_fallback():
 
 
 def test_explain_diff_v2_openai_backend_and_html_card(monkeypatch, tmp_path):
-    import rollout_diff.explain as exp_mod
+    import diffvid.explain as exp_mod
 
     res, fa, fb, shown = _sample_run()
     captured = {}

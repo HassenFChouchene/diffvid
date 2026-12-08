@@ -1,6 +1,28 @@
 # Changelog
 
-All notable changes to `rollout-diff` are documented here.
+All notable changes to `diffvid` (called `rollout-diff` before 1.1.0) are documented here.
+
+## [1.1.0] — 2026-12-08
+
+### Changed
+- **One name everywhere: `diffvid`.** The command is `diffvid` and the Python import is `import diffvid`.
+  The old command `rollout-diff` and `import rollout_diff` still work (the import shows a deprecation warning).
+- The optional VLM settings are now `DIFFVID_VLM_URL`, `DIFFVID_VLM_MODEL` and `DIFFVID_VLM_KEY` (were `ROLLOUT_DIFF_VLM_*`).
+- README: who it is for, a one-command try on public Hub runs, and a "For teams" section.
+
+### Added
+- **`diffvid watch`**: live fixed-camera workcell check. Watches a webcam, RTSP camera, video folder or LeRobot dataset,
+  splits it into work cycles, checks each cycle against a `.teach` model, shows a live operator page, writes JSONL events
+  and can POST PASS / FAIL to a webhook.
+- `check` and `watch`: `--ignore-distractors` ignores unchanged tabletop objects that don't match the taught task objects.
+- Consensus workspace from the good runs, ECC image alignment, a task-object gate, and masking of the human in teleop videos.
+- Detects an arm that is stuck at the end of a run.
+
+### Fixed
+- The image border left by ECC alignment no longer shows up as a change.
+- `WRONG LAYOUT` is not reported when the robot hides most of the region.
+
+The results table in the README was measured with 1.0.1; these changes were not re-measured on it.
 
 ## [1.0.1] — 2026-12-03
 

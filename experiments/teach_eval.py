@@ -1,4 +1,4 @@
-"""Score `rollout-diff teach` / `check` against hand labels of what is wrong at the end of each run.
+"""Score `diffvid teach` / `check` against hand labels of what is wrong at the end of each run.
 
     python experiments/teach_eval.py                       # all tasks in data/teach_eval/manifest.json
     python experiments/teach_eval.py --tasks dish veg      # some tasks
@@ -18,7 +18,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from rollout_diff import teach as T  # noqa: E402
+from diffvid import teach as T  # noqa: E402
 
 BF = "data/botfails/BotFails"
 OUT = ROOT / "out" / "teach_eval"
@@ -79,8 +79,8 @@ def score(claims, faults):
 
 def baseline_claims(a_path, b_path):
     """Today's A-vs-B diff (OBJECT DIFF channel, public robot cut-out): its boxed items as claims."""
-    from rollout_diff.core import compare, load_run
-    from rollout_diff.report import INFO_KINDS, summary
+    from diffvid.core import compare, load_run
+    from diffvid.report import INFO_KINDS, summary
     fa, fb = load_run(str(a_path)), load_run(str(b_path))
     res = compare(fa, fb, channels=True, spec_a=str(a_path), spec_b=str(b_path))
     shown, _ = summary(res)

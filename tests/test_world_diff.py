@@ -1,8 +1,8 @@
-"""Unit tests for rollout_diff.world_diff (fast, deterministic, no GPU / no model download)."""
+"""Unit tests for diffvid.world_diff (fast, deterministic, no GPU / no model download)."""
 import numpy as np
 
-from rollout_diff import world_diff as wd
-from rollout_diff.report import diff_badge, summary
+from diffvid import world_diff as wd
+from diffvid.report import diff_badge, summary
 
 
 def _unit(v):
@@ -289,7 +289,7 @@ def test_robot_dropout_guard_keeps_retracted_end_frame_but_drops_true_dropout(mo
     """When the robot cleanly retracts off-screen at the end (cov=0 and robot core pixels changed to empty table),
     keep that clean final frame! When GD drops out while the dark arm is still sitting there, drop the frame.
     (The experimental ROBOT_LEFT_CHECK, off by default; with it off, every low-coverage frame counts as a dropout.)"""
-    from rollout_diff.world import plates
+    from diffvid.world import plates
     monkeypatch.setattr(plates, "ROBOT_LEFT_CHECK", True)
     h, w = 64, 64
     bg = np.full((h, w, 3), 210, np.uint8)
@@ -357,7 +357,7 @@ def test_fixed_cell_end_check_gate_and_detection():
 
 def test_plate_stitching_matches_local_exposure_without_seam():
     """Filling a robot-masked end hole from an earlier brighter frame must match surrounding exposure (no seam)."""
-    from rollout_diff.world.plates import build_plates
+    from diffvid.world.plates import build_plates
 
     h, w = 80, 100
     # 10 frames: frames 0..7 are bright desk (195); frames 8..9 drop in exposure (170) with a masked arm on the right
@@ -383,7 +383,7 @@ def test_plate_stitching_matches_local_exposure_without_seam():
 
 def test_still_mask_ignores_smooth_shadow_but_flags_moving_object():
     """Smooth moving cast shadows stay marked still (no fake splice seams), while moving objects are flagged."""
-    from rollout_diff.world.plates import _still_mask
+    from diffvid.world.plates import _still_mask
 
     h, w = 160, 200
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -412,7 +412,7 @@ def test_still_mask_ignores_smooth_shadow_but_flags_moving_object():
 def test_sharp_plates_traces_arm_attached_cable_and_inpaints_parked_arm():
     """_sharp_plates erases thin dangling cables attached to the arm, smoothly inpaints never-uncovered
     parked arm pixels, and keeps solid task objects sitting on the table untouched."""
-    from rollout_diff.object_diff import _sharp_plates
+    from diffvid.object_diff import _sharp_plates
 
     h, w = 160, 200
     frames = np.full((10, h, w, 3), 195, np.uint8)

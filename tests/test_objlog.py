@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
-from rollout_diff import objlog as O
+from diffvid import objlog as O
 
 
 def _unit(v):
