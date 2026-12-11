@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "diffvid"
-version = "1.2.0"
+version = "1.2.1"
 description = "A git diff for robot runs: teach from a few good runs and check new rollouts (or diff two videos) for end-state, object-level, and timing failures — no VLM, no training, 100% Apache-2.0."
 readme = "README.md"
 license = {text = "Apache-2.0"}

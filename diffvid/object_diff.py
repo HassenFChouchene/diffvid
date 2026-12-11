@@ -50,7 +50,22 @@ def _inpaint_invalid(plate, valid):
     return cv2.inpaint(plate, inv, 7, cv2.INPAINT_TELEA)
 
 
-def _attach_arm_cables(frames, idx_sub, ms, latest=True):
+def _fast_median_rgb(frames, n_samp=20):
+    """Fast per-pixel temporal median RGB image as float32 (GPU torch.median when available, else uint8 np.partition)."""
+    step = max(1, len(frames) // n_samp)
+    sub = frames[::step]
+    try:
+        import torch
+        if torch.cuda.is_available():
+            t = torch.as_tensor(np.ascontiguousarray(sub), device="cuda")
+            return torch.median(t, dim=0).values.float().cpu().numpy()
+    except Exception:
+        pass
+    mid = len(sub) // 2
+    return np.partition(sub, mid, axis=0)[mid].astype(np.float32)
+
+
+def _attach_arm_cables(frames, idx_sub, ms, latest=True, bg_med=None):
     """Extend each keyframe robot mask `ms[i]` to thin moving robot cables/wires physically attached to the arm.
 
     Only thin filaments (vanishing under a 7x7 morphological opening, differing from the static background or
@@ -59,8 +74,8 @@ def _attach_arm_cables(frames, idx_sub, ms, latest=True):
     n_f, h, w = frames.shape[:3]
     if n_f < 4 or not ms.any():
         return ms
-    step = max(1, n_f // 20)
-    bg_med = np.median(frames[::step].astype(np.float32), axis=0)
+    if bg_med is None:
+        bg_med = _fast_median_rgb(frames, n_samp=20)
     bg_opp = frames[0 if latest else -1].astype(np.float32)
     k_open = max(5, int(round(min(h, w) * 0.024)) | 1)
     kern_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_open, k_open))
@@ -106,10 +121,12 @@ def _sharp_plates(frames, rob=None, mask_model=None, kf_masks=None):
         s_pos = [p for p, k in enumerate(kf_idx) if k <= int(0.32 * (n - 1))] or [0]
         e_pos = [p for p, k in enumerate(kf_idx) if k >= int(0.70 * (n - 1))] or [len(kf_idx) - 1]
 
+        bg_med = _fast_median_rgb(frames, n_samp=20)
+
         def _pick_kf(positions, latest=False):
             idx_sub = np.array([int(kf_idx[p]) for p in positions], dtype=int)
             ms = np.stack([cv2.dilate(kf_raw[p].astype(np.uint8), kern) > 0 for p in positions])
-            ms = _attach_arm_cables(frames, idx_sub, ms, latest=latest)
+            ms = _attach_arm_cables(frames, idx_sub, ms, latest=latest, bg_med=bg_med)
             st = _still_mask(frames, idx_sub)
             order = list(range(len(positions) - 1, -1, -1)) if latest else list(range(len(positions)))
             plate = frames[idx_sub[-1] if latest else idx_sub[0]].copy()
@@ -156,9 +173,11 @@ def _sharp_plates(frames, rob=None, mask_model=None, kf_masks=None):
     idx_s = np.unique(np.linspace(0, max(0, int(0.30 * (n - 1))), min(n, 5)).astype(int))
     idx_e = np.unique(np.linspace(max(0, int(0.72 * (n - 1))), n - 1, min(n, 5)).astype(int))
 
+    bg_med = _fast_median_rgb(frames, n_samp=20)
+
     def _pick(idx, latest=False):
         ms = _upsample_rob(rob[idx], h, w)
-        ms = _attach_arm_cables(frames, idx, ms, latest=latest)
+        ms = _attach_arm_cables(frames, idx, ms, latest=latest, bg_med=bg_med)
         st = _still_mask(frames, idx)
         order = list(range(len(idx) - 1, -1, -1)) if latest else list(range(len(idx)))
         plate = frames[idx[-1] if latest else idx[0]].copy()

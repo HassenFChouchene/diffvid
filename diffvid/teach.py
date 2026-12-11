@@ -32,8 +32,8 @@ from .world.models import patch_tokens_reg_layers
 # Let the usual side-by-side video report (report.write_html) draw and grade check claims too.
 R.COLORS.update({"UNEXPECTED": "#dc2626", "INCOMPLETE": "#ea580c", "WRONG TARGET": "#c026d3", "WRONG STATE": "#0891b2",
                  "WRONG SPOT": "#7c3aed", "SPOT EMPTY": "#a16207", "WRONG LAYOUT": "#0e7490", "VANISHED": "#be123c",
-                 "ALREADY DONE": "#d97706"})
-R.FAILS.update({"UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT", "VANISHED"})
+                 "ALREADY DONE": "#d97706", "CAMERA MOVED": "#9333ea"})
+R.FAILS.update({"UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT", "VANISHED", "CAMERA MOVED"})
 
 WIN = 2              # +-2 cells (about +-6 % of the frame) of position tolerance against good runs
 CHANGE_THR = 0.35    # start-vs-end distance (same run) that counts as "something changed here"
@@ -68,6 +68,289 @@ SELF_BG_CHK = 32.0   # max same-frame full LAB+texture distance to confirm a cel
 SELF_BG_FLAT = 12.0  # max local std_L and edge gradient for flat background surfaces (excludes textured/3D objects)
 TASK_OBJ_SIM = 0.65  # min DINOv2 component-mean cosine to demo moved task-object patches for unchanged spots
 TASK_OBJ_MAX = 256   # max task-object patch descriptors stored in .teach model
+AUTO_ALIGN = True    # auto-correct small fixed-camera vibration/tilt via ECC on static background
+ALIGN_MAX_SHIFT = 0.12   # max correctable shift as fraction of frame size (~12%)
+ALIGN_MAX_DEG = 6.0      # max correctable camera rotation (degrees); above -> CAMERA MOVED
+REGION_ZOOM = True       # auto zoomed 32x32 DINOv2 check on localized workspace for thin/small parts
+ZOOM_MAX_AREA = 0.72     # only zoom when workspace box covers <=72% of frame (meaningful resolution gain)
+ZOOM_WIN = 1             # +-1 zoomed cell tolerance (finer than coarse WIN=2)
+ZOOM_FLOOR = 0.48        # minimum zoomed end-state cosine distance floor (prevents minor shadow/edge false alarms)
+ZOOM_MARGIN = 0.08       # leave-one-out margin above worst held-out good run
+ZOOM_MIN_CELLS = 5       # >=5 zoomed cells (~1.5-2 coarse cells: catches thin pipettes/screws cleanly)
+
+
+# ---------------------------------------------------------------- auto ECC camera-drift alignment
+def _ecc_corr(a: np.ndarray, b: np.ndarray, mask: np.ndarray | None = None) -> float:
+    """Zero-mean normalized cross-correlation (same objective as OpenCV ECC) over masked pixels."""
+    if mask is not None and mask.any():
+        va, vb = a[mask].astype(np.float64), b[mask].astype(np.float64)
+    else:
+        va, vb = a.ravel().astype(np.float64), b.ravel().astype(np.float64)
+    if len(va) < 50:
+        return 0.0
+    va = va - va.mean()
+    vb = vb - vb.mean()
+    denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
+    return float(np.dot(va, vb) / denom) if denom > 1e-8 else 0.0
+
+
+def estimate_camera_drift(ref_rgb: np.ndarray, cur_rgb: np.ndarray, static_mask_g: np.ndarray | None = None) -> dict:
+    """Estimate Euclidean camera drift (dx, dy, angle) from `cur_rgb` back to `ref_rgb` using ECC
+    on static background pixels. Fast (~15 ms CPU) and safe (never warps if already aligned)."""
+    h, w = cur_rgb.shape[:2]
+    if ref_rgb is None or float(np.std(cur_rgb)) < 5.0 or float(np.std(ref_rgb)) < 5.0:
+        return dict(status="OK", dx=0.0, dy=0.0, deg=0.0, cc0=1.0, cc1=1.0, M=None)
+
+    aw = min(320, w)
+    ah = max(32, int(round(h * (aw / float(w)))))
+    sx, sy = w / float(aw), h / float(ah)
+
+    ref_g = cv2.cvtColor(cv2.resize(ref_rgb, (aw, ah), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(np.float32)
+    cur_g = cv2.cvtColor(cv2.resize(cur_rgb, (aw, ah), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+    mask_u8 = None
+    mask_bool = None
+    if static_mask_g is not None:
+        m = cv2.resize(static_mask_g.astype(np.uint8), (aw, ah), interpolation=cv2.INTER_NEAREST) > 0
+        if float(m.mean()) >= 0.20:
+            mask_bool = m
+            mask_u8 = (m.astype(np.uint8) * 255)
+
+    cc0 = _ecc_corr(ref_g, cur_g, mask_bool)
+    warp = np.eye(2, 3, dtype=np.float32)
+    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-4)
+    try:
+        # findTransformECC maps template (ref_g) -> input (cur_g); WARP_INVERSE_MAP aligns cur_g -> ref_g
+        cc1, warp = cv2.findTransformECC(ref_g, cur_g, warp, cv2.MOTION_EUCLIDEAN, criteria, mask_u8, 3)
+        cc1 = float(cc1)
+    except cv2.error:
+        cc1 = cc0
+        warp = np.eye(2, 3, dtype=np.float32)
+
+    # Convert warp (cur -> ref via WARP_INVERSE_MAP) to explicit forward cur -> ref affine matrix
+    M_inv = cv2.invertAffineTransform(warp)
+    deg = float(np.degrees(np.arctan2(M_inv[1, 0], M_inv[0, 0])))
+    dx_s, dy_s = float(M_inv[0, 2]), float(M_inv[1, 2])
+    dx_px, dy_px = dx_s * sx, dy_s * sy
+    shift_frac = float(np.hypot(dx_px / max(w, 1), dy_px / max(h, 1)))
+
+    # Scale affine matrix to full native (w, h) coordinates
+    S = np.array([[sx, 0.0, 0.0], [0.0, sy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    S_inv = np.array([[1.0 / sx, 0.0, 0.0], [0.0, 1.0 / sy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    M3 = np.vstack([M_inv.astype(np.float64), [0.0, 0.0, 1.0]])
+    M_full = (S @ M3 @ S_inv)[:2, :].astype(np.float32)
+
+    # Check if camera moved beyond safe auto-correction range (never fire if unwarped background already correlates >= 0.80)
+    if cc0 < 0.80 and (shift_frac > ALIGN_MAX_SHIFT or abs(deg) > ALIGN_MAX_DEG) and cc1 >= cc0:
+        return dict(status="CAMERA_MOVED", dx=round(dx_px, 1), dy=round(dy_px, 1), deg=round(deg, 2),
+                    shift_frac=round(shift_frac, 4), cc0=round(cc0, 3), cc1=round(cc1, 3), M=None)
+
+    # If ECC failed completely and raw correlation is very low, check coarse rotation/shift failure
+    if cc0 < 0.45 and cc1 < 0.55:
+        return dict(status="CAMERA_MOVED", dx=round(dx_px, 1), dy=round(dy_px, 1), deg=round(deg, 2),
+                    shift_frac=round(shift_frac, 4), cc0=round(cc0, 3), cc1=round(cc1, 3), M=None)
+
+    # Small negligible jitter: leave untouched to avoid any interpolation blur
+    if shift_frac < 0.004 and abs(deg) < 0.25:
+        return dict(status="OK", dx=round(dx_px, 1), dy=round(dy_px, 1), deg=round(deg, 2),
+                    shift_frac=round(shift_frac, 4), cc0=round(cc0, 3), cc1=round(cc1, 3), M=None)
+
+    # Correctable drift: require real ECC improvement so we never warp on lighting/object changes
+    if cc1 >= 0.70 and cc1 > cc0 + 0.015:
+        return dict(status="CORRECTED", dx=round(dx_px, 1), dy=round(dy_px, 1), deg=round(deg, 2),
+                    shift_frac=round(shift_frac, 4), cc0=round(cc0, 3), cc1=round(cc1, 3), M=M_full)
+
+    return dict(status="OK", dx=round(dx_px, 1), dy=round(dy_px, 1), deg=round(deg, 2),
+                shift_frac=round(shift_frac, 4), cc0=round(cc0, 3), cc1=round(cc1, 3), M=None)
+
+
+def _zoom_boxes_from_mask(changed: np.ndarray, zones: np.ndarray, workspace: np.ndarray) -> list[list[float]]:
+    """Return 1-2 tight normalized crop boxes [x0,y0,x1,y1] covering active object zones at 2-4x zoom."""
+    ch_any = changed.any(0) if (changed is not None and len(changed)) else np.zeros((G, G), bool)
+    z_any = np.any(zones, axis=0) if (zones is not None and len(zones)) else np.zeros((G, G), bool)
+    base = ch_any | z_any
+    if not base.any():
+        base = workspace
+    if not base.any():
+        return []
+    # Try single tight box first if compact enough for genuine zoom gain (<= 55% of frame)
+    b = _box(base)
+    pad = 0.08
+    single = [max(0.0, round(b[0] - pad, 4)), max(0.0, round(b[1] - pad, 4)),
+              min(1.0, round(b[2] + pad, 4)), min(1.0, round(b[3] + pad, 4))]
+    if 0.01 < (single[2] - single[0]) * (single[3] - single[1]) <= 0.55:
+        return [single]
+    # Otherwise cluster into up to 2 compact sub-regions (e.g. pick zone + place zone)
+    merged = cv2.dilate(base.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    comps = sorted(_components(merged, min_cells=4), key=lambda m: -int(m.sum()))[:2]
+    boxes = []
+    for comp in comps:
+        cb = _box(comp & base if (comp & base).any() else comp)
+        zb = [max(0.0, round(cb[0] - pad, 4)), max(0.0, round(cb[1] - pad, 4)),
+              min(1.0, round(cb[2] + pad, 4)), min(1.0, round(cb[3] + pad, 4))]
+        if 0.01 < (zb[2] - zb[0]) * (zb[3] - zb[1]) <= ZOOM_MAX_AREA:
+            boxes.append(zb)
+    # Fallback: if still too wide (single giant cluster), zoom into left + right halves of `single`
+    if not boxes:
+        mx = round(0.5 * (single[0] + single[2]), 4)
+        for x0, x1 in ((single[0], min(1.0, mx + 0.04)), (max(0.0, mx - 0.04), single[2])):
+            zb = [x0, single[1], x1, single[3]]
+            if 0.01 < (zb[2] - zb[0]) * (zb[3] - zb[1]) <= ZOOM_MAX_AREA:
+                boxes.append(zb)
+    return boxes[:2]
+
+
+def _zoom_crops_feats(img_rgb: np.ndarray, valid_g: np.ndarray, zboxes: list[list[float]]):
+    """Extract batched (K, G, G, D) DINOv2 features + (K, G, G) valid masks for K zoomed crops."""
+    h, w = img_rgb.shape[:2]
+    vg_full = cv2.resize(valid_g.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+    crops, vcs = [], []
+    for zbox in zboxes:
+        x0 = max(0, min(w - 8, int(round(zbox[0] * w))))
+        y0 = max(0, min(h - 8, int(round(zbox[1] * h))))
+        x1 = max(x0 + 8, min(w, int(round(zbox[2] * w))))
+        y1 = max(y0 + 8, min(h, int(round(zbox[3] * h))))
+        crops.append(img_rgb[y0:y1, x0:x1])
+        vcs.append(_grid(vg_full[y0:y1, x0:x1], G))
+    Fs = patch_tokens_reg_layers(crops, layers=OBJ_LAYERS)
+    return [_fuse(F) for F in Fs], vcs
+
+
+def _learn_region_zoom(states: list[dict], changed: np.ndarray, zones: np.ndarray, workspace: np.ndarray) -> dict:
+    """Learn high-resolution zoomed 32x32 DINOv2 end-state banks over 1-2 tight active object crops."""
+    if not REGION_ZOOM or len(states) < 2 or any(s.get("end_img") is None for s in states):
+        return {}
+    if float(np.std(states[0]["end_img"])) < 5.0:
+        return {}
+    zboxes = _zoom_boxes_from_mask(changed, zones, workspace)
+    if not zboxes:
+        return {}
+    n, k_z = len(states), len(zboxes)
+    all_zf = [[] for _ in range(k_z)]
+    all_zv = [[] for _ in range(k_z)]
+    for s in states:
+        fs, vs = _zoom_crops_feats(s["end_img"], s["valid_e"], zboxes)
+        for ci in range(k_z):
+            all_zf[ci].append(fs[ci])
+            all_zv[ci].append(vs[ci])
+
+    k3 = np.ones((3, 3), np.uint8)
+    kept_boxes, kept_zf, kept_zv, kept_thr = [], [], [], []
+    for ci in range(k_z):
+        ZF, ZV = all_zf[ci], all_zv[ci]
+        loo_list = []
+        for r in range(n):
+            sim = window_max_sim(ZF[r], [ZF[k] for k in range(n) if k != r],
+                                 [ZV[k] for k in range(n) if k != r], win=ZOOM_WIN)
+            loo_list.append(np.where(ZV[r] & (sim > -0.5), np.clip(1.0 - sim, 0.0, 1.0), 0.0))
+        loo = np.stack(loo_list)
+        def _has_fp(m):
+            for r in range(n):
+                bar = np.maximum(cv2.dilate(np.delete(loo, r, 0).max(0), k3) + m, ZOOM_FLOOR)
+                if _components((loo[r] > bar) & ZV[r], min_cells=ZOOM_MIN_CELLS):
+                    return True
+            return False
+        mz = next((m for m in np.arange(ZOOM_MARGIN, 1.0, 0.02) if not _has_fp(m)), None)
+        if mz is not None:
+            kept_boxes.append(zboxes[ci])
+            kept_zf.append(np.stack(ZF).astype(np.float16))
+            kept_zv.append(np.stack(ZV))
+            kept_thr.append(np.maximum(cv2.dilate(loo.max(0), k3) + mz, ZOOM_FLOOR).astype(np.float32))
+    if not kept_boxes:
+        return {}
+    return dict(
+        zoom_boxes=np.array(kept_boxes, np.float32),     # (K, 4)
+        Z_bank=np.stack(kept_zf, axis=0),                # (K, n, G, G, D)
+        Zv_bank=np.stack(kept_zv, axis=0),               # (K, n, G, G)
+        zoom_thr=np.stack(kept_thr, axis=0),             # (K, G, G)
+    )
+
+
+def _check_region_zoom(model: dict, s: dict, claims: list[dict], zones: np.ndarray, ignore_distractors: bool = False) -> list[dict]:
+    """Run zoomed 32x32 DINOv2 check on 1-2 active object crops to catch thin/small objects missed on coarse grid."""
+    if not REGION_ZOOM or "Z_bank" not in model or "zoom_boxes" not in model or s.get("end_img") is None:
+        return []
+    zboxes = [list(map(float, b)) for b in model["zoom_boxes"]]
+    zfs, zvs = _zoom_crops_feats(s["end_img"], s["valid_e"], zboxes)
+    zsfs = _zoom_crops_feats(s["start_img"], s["valid_s"], zboxes)[0] if (ignore_distractors and s.get("start_img") is not None) else None
+
+    out = []
+    zone_any = np.any(zones, axis=0) if len(zones) else np.zeros((G, G), bool)
+    for ci, zbox in enumerate(zboxes):
+        Z_bank = list(model["Z_bank"][ci].astype(np.float32))
+        Zv_bank = list(model["Zv_bank"][ci].astype(bool))
+        z_thr = model["zoom_thr"][ci].astype(np.float32)
+        zf, zv = zfs[ci], zvs[ci]
+        sim = window_max_sim(zf, Z_bank, Zv_bank, win=ZOOM_WIN)
+        dist = np.where(zv & (sim > -0.5), np.clip(1.0 - sim, 0.0, 1.0), 0.0)
+        z_ch = np.clip(1.0 - (zsfs[ci] * zf).sum(-1), 0.0, 2.0) if zsfs is not None else None
+        hits = (dist > z_thr) & zv
+        zw, zh = zbox[2] - zbox[0], zbox[3] - zbox[1]
+        for comp in _components(hits, min_cells=ZOOM_MIN_CELLS):
+            cb = _box(comp)
+            fb = [
+                round(zbox[0] + cb[0] * zw, 4),
+                round(zbox[1] + cb[1] * zh, 4),
+                round(zbox[0] + cb[2] * zw, 4),
+                round(zbox[1] + cb[3] * zh, 4),
+            ]
+            if any(c.get("box") and _touch(c["box"], fb, m=0.02) for c in claims + out):
+                continue
+            cx, cy = int(min(G - 1, max(0, (fb[0] + fb[2]) * 0.5 * G))), int(min(G - 1, max(0, (fb[1] + fb[3]) * 0.5 * G)))
+            kind = "WRONG STATE" if zone_any[cy, cx] else "UNEXPECTED"
+            if ignore_distractors and kind == "UNEXPECTED" and z_ch is not None:
+                if float(z_ch[comp].max()) < CHANGE_THR:
+                    continue
+            peak = float(dist[comp].max())
+            bar = float(z_thr[comp].mean())
+            out.append(dict(
+                kind=kind,
+                box=fb,
+                score=round(peak / max(bar, 1e-6), 3),
+                text=f"{colour(s['end_img'], fb)} small/thin object here ({where(fb)}) at the end; differs from all {model['meta']['n_runs']} good runs (zoomed check)",
+                evidence=f"zoomed look {peak:.2f} vs bar {bar:.2f} ({int(comp.sum())} zoomed cells)",
+            ))
+    return out
+
+
+def _align_plates_to_model(model: dict, pl: dict, cover: np.ndarray, arm_end: np.ndarray):
+    """Apply Auto ECC camera-drift alignment against the taught model's static background reference."""
+    ref_rgb = model.get("align_ref")
+    if ref_rgb is None:
+        ref_rgb = model.get("preview")
+    if ref_rgb is None:
+        return pl, cover, arm_end, None, dict(status="OK", dx=0.0, dy=0.0, deg=0.0, cc0=1.0, cc1=1.0, M=None)
+
+    zones = model.get("zones")
+    static_g = ~np.any(zones.astype(bool), axis=0) if (zones is not None and len(zones)) else None
+    drift = estimate_camera_drift(ref_rgb, pl["start_plate"], static_mask_g=static_g)
+    if drift["status"] != "CORRECTED" or drift["M"] is None:
+        return pl, cover, arm_end, None, drift
+
+    M = drift["M"]
+    h, w = pl["start_plate"].shape[:2]
+    sp = cv2.warpAffine(pl["start_plate"], M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    ep = cv2.warpAffine(pl["end_plate"], M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    vs = cv2.warpAffine(pl["valid_start"].astype(np.uint8), M, (w, h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0) > 0
+    ve = cv2.warpAffine(pl["valid_end"].astype(np.uint8), M, (w, h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0) > 0
+    fov = cv2.warpAffine(np.ones((h, w), np.uint8), M, (w, h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0) > 0
+
+    ch, cw = cover.shape[:2]
+    if (ch, cw) != (h, w):
+        cover_full = cv2.resize(cover.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+    else:
+        cover_full = cover.astype(np.float32)
+    cover_w = cv2.warpAffine(cover_full, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+
+    if arm_end is not None:
+        ah, aw = arm_end.shape[:2]
+        ae_full = cv2.resize(arm_end.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) if (ah, aw) != (h, w) else arm_end.astype(np.uint8)
+        arm_end_w = cv2.warpAffine(ae_full, M, (w, h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0) > 0
+    else:
+        arm_end_w = None
+
+    pl_out = dict(pl, start_plate=sp, end_plate=ep, valid_start=vs & fov, valid_end=ve & fov)
+    return pl_out, cover_w, arm_end_w, _grid(fov), drift
 
 
 # ---------------------------------------------------------------- one run -> robot-free state
@@ -153,7 +436,7 @@ def window_min_absdiff(D, bank, bank_valid, win=WIN):
     return np.where(np.isfinite(best), best, 0.0).astype(np.float32)
 
 
-def run_state(run, fps=10, cam="side", mask_model=None, log=None, fine=False, spec=None):
+def run_state(run, fps=10, cam="side", mask_model=None, log=None, fine=False, spec=None, align_model=None):
     """A video / LeRobot episode (or its frames) -> robot-free start and end pictures plus 32x32 features."""
     frames = load_run(run, fps=fps, cam=cam) if isinstance(run, (str, Path)) else run
     if mask_model is None:
@@ -175,11 +458,18 @@ def run_state(run, fps=10, cam="side", mask_model=None, log=None, fine=False, sp
         pl = _sharp_plates(frames, kf_masks=(idx, ms))
         cover = ms.any(0).astype(np.float32)
         arm_end = ms[-1]
+    fov_g, drift = None, None
+    if AUTO_ALIGN and align_model is not None:
+        pl, cover, arm_end, fov_g, drift = _align_plates_to_model(align_model, pl, cover, arm_end)
     reach = cv2.resize(cover, (G, G), interpolation=cv2.INTER_AREA) >= 0.2
     F0, F1 = patch_tokens_reg_layers([pl["start_plate"], pl["end_plate"]], layers=OBJ_LAYERS)
     out = dict(S=_fuse(F0), E=_fuse(F1), valid_s=_grid(pl["valid_start"]), valid_e=_grid(pl["valid_end"]),
                change=_pair_diff_32(None, None, F0, F1, rad=1), start_img=pl["start_plate"],
                end_img=pl["end_plate"], reach=reach, n=len(frames), arm_end=arm_end)
+    if fov_g is not None:
+        out["fov_g"] = fov_g
+    if drift is not None:
+        out["drift"] = drift
     if DEPTH:
         out["D_s"], out["D_e"] = depth_maps([pl["start_plate"], pl["end_plate"]])
     spec = spec or (run if isinstance(run, (str, Path)) else None)
@@ -202,8 +492,28 @@ def run_state(run, fps=10, cam="side", mask_model=None, log=None, fine=False, sp
 # ---------------------------------------------------------------- shared maths
 def window_max_sim(F, bank, bank_valid, win=WIN):
     """Per cell, the best cosine similarity of F[y, x] to any valid bank feature within +-win cells."""
-    best = np.full(F.shape[:2], -1.0, np.float32)
+    if len(bank) == 0:
+        return np.full(F.shape[:2], -1.0, np.float32)
     gh, gw = F.shape[:2]
+    try:
+        import torch
+        if torch.cuda.is_available() and len(bank) >= 1:
+            dev = torch.device("cuda")
+            ft = torch.as_tensor(F, device=dev, dtype=torch.float16)
+            xb = torch.as_tensor(np.asarray(bank, dtype=np.float16), device=dev)          # (N, H, W, D)
+            vb = torch.as_tensor(np.asarray(bank_valid, dtype=bool), device=dev)         # (N, H, W)
+            best = torch.full((gh, gw), -1.0, device=dev, dtype=torch.float32)
+            for dy in range(-win, win + 1):
+                ya0, ya1, yb0, yb1 = max(0, -dy), gh - max(0, dy), max(0, dy), gh - max(0, -dy)
+                for dx in range(-win, win + 1):
+                    xa0, xa1, xb0, xb1 = max(0, -dx), gw - max(0, dx), max(0, dx), gw - max(0, -dx)
+                    sim = (ft[ya0:ya1, xa0:xa1].unsqueeze(0) * xb[:, yb0:yb1, xb0:xb1]).sum(-1).float()
+                    sim = torch.where(vb[:, yb0:yb1, xb0:xb1], sim, -1.0)
+                    best[ya0:ya1, xa0:xa1] = torch.maximum(best[ya0:ya1, xa0:xa1], sim.max(0).values)
+            return best.cpu().numpy()
+    except Exception:
+        pass
+    best = np.full((gh, gw), -1.0, np.float32)
     for X, V in zip(bank, bank_valid):
         X = X.astype(np.float32)
         for dy in range(-win, win + 1):
@@ -567,10 +877,13 @@ def teach(states, runs=(), task="", log=print):
                 "(normal when objects return to their start spot or end in varying places; "
                 "check still watches for unexpected leftovers and timing shifts; add --objects to track moved items)")
     self_bg = _learn_self_bg(states, zones, changed)
+    zoom = _learn_region_zoom(states, changed, zones, workspace)
+    align_ref = (np.median(np.stack([s["start_img"] for s in states]), axis=0).astype(np.uint8)
+                 if all(s.get("start_img") is not None for s in states) else states[0]["end_img"])
     return dict(meta=meta, E_bank=np.stack(E_bank).astype(np.float16), Ve_bank=np.stack(Ve_bank),
                 zones=np.stack(zones) if zones else np.zeros((0, G, G), bool), obj_desc=obj_desc.astype(np.float16),
                 obj_zone=obj_zone, task_obj_bank=task_obj_bank, left_thr=left_thr, left_thr_raw=left_thr_raw, workspace=workspace, S_small=np.stack([_pool(s["S"]) for s in states]).astype(np.float16),
-                preview=states[0]["end_img"], **fine, **depth, **spots, **look, **self_bg)
+                preview=states[0]["end_img"], align_ref=align_ref, **fine, **depth, **spots, **look, **self_bg, **zoom)
 
 
 def _patch_mat(img_rgb):
@@ -820,7 +1133,18 @@ def _align_eval_to_demo(model, s, min_shift_px: float = 3.0):
 # ---------------------------------------------------------------- check
 def check(model, s, small_parts=False, ignore_distractors=False):
     """A run's state -> list of claims (kind, text, box, evidence), checked against the taught good runs."""
-    s = _align_eval_to_demo(model, s)
+    drift = s.get("drift") or {}
+    if drift.get("status") == "CAMERA_MOVED":
+        return [dict(
+            kind="CAMERA MOVED",
+            type="failure",
+            box=[0.0, 0.0, 1.0, 1.0],
+            score=round(float(drift.get("shift_frac", 0.0)), 3),
+            text=f"camera moved significantly since teach ({drift.get('dx', 0):+.0f}, {drift.get('dy', 0):+.0f} px, {drift.get('deg', 0):+.1f} deg) — re-align camera or re-teach",
+            evidence=f"ECC correlation {drift.get('cc0', 0):.2f} -> {drift.get('cc1', 0):.2f} (limit {int(ALIGN_MAX_SHIFT*100)}% shift / {ALIGN_MAX_DEG:.0f} deg)",
+        )]
+    if drift.get("status") != "CORRECTED":
+        s = _align_eval_to_demo(model, s)
     s = _apply_self_bg(model, s)
     meta, zones = model["meta"], model["zones"].astype(bool)
     E_bank = model["E_bank"].astype(np.float32)
@@ -1093,6 +1417,8 @@ def check(model, s, small_parts=False, ignore_distractors=False):
                     text=f"robot arm remained obstructing the workspace ({where(box)}) at the end, unlike all {n_good} good runs",
                     evidence=f"{occ_n} occluded workspace cells ({occ_n / float(bank_clear.sum()):.0%}); good runs at most {max(good_occ) if good_occ else 0}",
                 ))
+    if not any(c["kind"] in ("INCOMPLETE", "UNEXPECTED", "WRONG STATE", "WRONG LAYOUT") for c in claims):
+        claims += _check_region_zoom(model, s, claims, zones, ignore_distractors=ignore_distractors)
     for c in claims:
         for k in ("zone_idx", "fill", "lo", "hi"):
             c.pop(k, None)
@@ -1192,7 +1518,7 @@ def _touch(b1, b2, m=1 / 16):
 
 
 # A failure is a wrong end state; everything else (timing, a mid-run moment) is a difference from the good runs.
-END_KINDS = ("UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT", "VANISHED",
+END_KINDS = ("UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT", "VANISHED", "CAMERA MOVED",
              "NOT MOVED", "NOT PLACED", "DROPPED", "STILL HELD", "WRONG POSE", "EXTRA")      # the last six: --objects
 OBJECTS_HELP = ("also follow every object the robot moves with SAM 2.1 (NOT MOVED, NOT PLACED, WRONG TARGET, DROPPED, "
                 "STILL HELD, WRONG POSE, EXTRA); about 40 s per run on a cloud GPU, minutes on a laptop")
@@ -1485,7 +1811,7 @@ def main_check(argv):
         notes = []
         try:
             fb = load_run(r, fps=fps, cam=cam)
-            s = run_state(fb, fps=fps, cam=cam, mask_model=mm, fine=args.small_parts, spec=r)
+            s = run_state(fb, fps=fps, cam=cam, mask_model=mm, fine=args.small_parts, spec=r, align_model=model)
             claims = check(model, s, small_parts=args.small_parts, ignore_distractors=args.ignore_distractors)
             info = ""
             if tref:

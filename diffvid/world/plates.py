@@ -24,30 +24,44 @@ def _still_mask(frames, idx):
     jagged splice holes across bare surfaces.
     """
     n, h, w = frames.shape[:3]
-    sigma = max(4.0, 0.024 * min(h, w))
+    if n <= 1:
+        return np.ones((len(idx), h, w), dtype=bool)
+    # Run at half resolution when frame is >= 200px (sigma=0.024*min(h,w) + 7x7 box blur are inherently low-res)
+    scale = 0.5 if min(h, w) >= 200 else 1.0
+    sh, sw = (max(32, int(round(h * scale))), max(32, int(round(w * scale)))) if scale < 1.0 else (h, w)
+    sigma = max(2.0, 0.024 * min(sh, sw))
+    k_box = 5 if scale < 1.0 else 7
+
+    # Cache per-frame (rgb, high-pass, ab) across adjacent keyframes so shared neighbors are computed once
+    cache = {}
+    def _prep(fi):
+        if fi not in cache:
+            im = cv2.resize(frames[fi], (sw, sh), interpolation=cv2.INTER_AREA) if scale < 1.0 else frames[fi]
+            f = im.astype(np.float32)
+            f_hp = f - cv2.GaussianBlur(f, (0, 0), sigmaX=sigma)
+            f_ab = cv2.cvtColor(im, cv2.COLOR_RGB2LAB)[..., 1:].astype(np.float32)
+            cache[fi] = (f, f_hp, f_ab)
+        return cache[fi]
+
     out = []
     for k in idx:
-        if n <= 1:
-            out.append(np.ones((h, w), dtype=bool))
-            continue
-        f = frames[k].astype(np.float32)
-        f_hp = f - cv2.GaussianBlur(f, (0, 0), sigmaX=sigma)
-        f_ab = cv2.cvtColor(frames[k], cv2.COLOR_RGB2LAB)[..., 1:].astype(np.float32)
-        d_raw = np.zeros((h, w), np.float32)
-        d_hp = np.zeros((h, w), np.float32)
-        d_ab = np.zeros((h, w), np.float32)
-        for nb in ([k - 1] if k > 0 else []) + ([k + 1] if k < n - 1 else []):
-            fn = frames[nb].astype(np.float32)
-            fn_hp = fn - cv2.GaussianBlur(fn, (0, 0), sigmaX=sigma)
-            fn_ab = cv2.cvtColor(frames[nb], cv2.COLOR_RGB2LAB)[..., 1:].astype(np.float32)
+        f, f_hp, f_ab = _prep(int(k))
+        d_raw = np.zeros((sh, sw), np.float32)
+        d_hp = np.zeros((sh, sw), np.float32)
+        d_ab = np.zeros((sh, sw), np.float32)
+        for nb in ([int(k) - 1] if k > 0 else []) + ([int(k) + 1] if k < n - 1 else []):
+            fn, fn_hp, fn_ab = _prep(nb)
             d_raw = np.maximum(d_raw, np.abs(f - fn).mean(-1))
             d_hp = np.maximum(d_hp, np.abs(f_hp - fn_hp).mean(-1))
-            d_ab = np.maximum(d_ab, np.linalg.norm(f_ab - fn_ab, axis=-1))
-        d_raw = cv2.blur(d_raw, (7, 7))
-        d_hp = cv2.blur(d_hp, (7, 7))
-        d_ab = cv2.blur(d_ab, (7, 7))
-        moving = (d_raw >= 7.5) & ((d_hp >= 7.5) | (d_ab >= 7.5))
-        out.append(~moving)
+            dab = f_ab - fn_ab
+            d_ab = np.maximum(d_ab, np.sqrt(dab[..., 0] ** 2 + dab[..., 1] ** 2))
+        d_raw = cv2.blur(d_raw, (k_box, k_box))
+        d_hp = cv2.blur(d_hp, (k_box, k_box))
+        d_ab = cv2.blur(d_ab, (k_box, k_box))
+        still_s = ~((d_raw >= 7.5) & ((d_hp >= 7.5) | (d_ab >= 7.5)))
+        if scale < 1.0:
+            still_s = cv2.resize(still_s.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+        out.append(still_s)
     return np.stack(out)
 
 
@@ -55,13 +69,26 @@ def _frame_motion_envelope(frames):
     """Exposure-invariant per-pixel high-percentile frame-to-frame motion across the video."""
     n = len(frames)
     step = max(1, n // 35)
-    sub = frames[::step].astype(np.float32)
-    if len(sub) < 2:
+    sub_u8 = frames[::step]
+    if len(sub_u8) < 2:
         return np.zeros(frames.shape[1:3], np.float32)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            t = torch.as_tensor(np.ascontiguousarray(sub_u8), device="cuda", dtype=torch.float16)
+            df = t[1:] - t[:-1]
+            df = df - df[:, ::4, ::4].flatten(1, 2).median(dim=1).values[:, None, None, :]
+            mag = df.abs().mean(dim=-1)
+            k = min(mag.shape[0], max(1, int(round(0.92 * (mag.shape[0] - 1))) + 1))
+            return torch.kthvalue(mag, k, dim=0).values.float().cpu().numpy()
+    except Exception:
+        pass
+    sub = sub_u8.astype(np.float32)
     df = np.diff(sub, axis=0)
-    df -= np.median(df, axis=(1, 2), keepdims=True)
+    df -= np.median(df[:, ::4, ::4], axis=(1, 2), keepdims=True)
     mag = np.abs(df).mean(-1)
-    return np.percentile(mag, 92, axis=0)
+    k = min(len(mag) - 1, int(round(0.92 * (len(mag) - 1))))
+    return np.partition(mag, k, axis=0)[k]
 
 
 def _scene_like_frame0(m, img, f0, m0):

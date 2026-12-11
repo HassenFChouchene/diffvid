@@ -588,3 +588,69 @@ def test_main_object_bank_strips_table_and_ignores_distractors():
     assert any(c["kind"] == "UNEXPECTED" for c in T.check(model, ev_fail, ignore_distractors=True))
 
 
+def test_auto_ecc_camera_drift_alignment():
+    """Auto ECC detects aligned scenes (OK), auto-corrects mild tripod bumps (CORRECTED),
+    and emits CAMERA MOVED for severe bumps (>6 deg)."""
+    import cv2
+
+    rng = np.random.default_rng(7)
+    h, w = 240, 320
+    ref = np.full((h, w, 3), 140, np.uint8)
+    for _ in range(45):
+        x0, y0 = int(rng.integers(10, w - 50)), int(rng.integers(10, h - 50))
+        bw, bh = int(rng.integers(14, 42)), int(rng.integers(14, 42))
+        col = tuple(int(c) for c in rng.integers(30, 230, size=3))
+        cv2.rectangle(ref, (x0, y0), (x0 + bw, y0 + bh), col, -1)
+    ref = cv2.GaussianBlur(ref, (3, 3), 0.8)
+
+    def _warp(im, dx, dy, deg):
+        M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), deg, 1.0)
+        M[0, 2] += dx
+        M[1, 2] += dy
+        return cv2.warpAffine(im, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    # 1) Unmoved camera -> OK (no unnecessary warp)
+    d_ok = T.estimate_camera_drift(ref, ref.copy())
+    assert d_ok["status"] == "OK" and d_ok["M"] is None
+
+    # 2) Mild bump (+10px, -6px, +2.5 deg) -> CORRECTED with high ECC correlation
+    bumped = _warp(ref, 10.0, -6.0, 2.5)
+    d_fix = T.estimate_camera_drift(ref, bumped)
+    assert d_fix["status"] == "CORRECTED" and d_fix["M"] is not None
+    assert d_fix["cc1"] > 0.95 and abs(d_fix["deg"] - 2.5) < 0.6
+
+    # 3) Severe bump (+12 deg) -> CAMERA_MOVED diagnostic claim
+    severe = _warp(ref, 20.0, 15.0, 12.0)
+    d_bad = T.estimate_camera_drift(ref, severe)
+    assert d_bad["status"] == "CAMERA_MOVED"
+    m_dummy = T.teach([run([(APPLE, (12, 12))], [(APPLE, (20, 12))]) for _ in range(3)], log=None)
+    s_bad = run([(APPLE, (12, 12))], [(APPLE, (20, 12))])
+    s_bad["drift"] = d_bad
+    claims = T.check(m_dummy, s_bad)
+    assert len(claims) == 1 and claims[0]["kind"] == "CAMERA MOVED"
+
+
+def test_auto_region_zoom_boxes_and_gating():
+    """_zoom_boxes_from_mask produces tight <=0.55 or split <=0.72 crop boxes for localized or wide tasks."""
+    ch = np.zeros((2, G, G), bool)
+    ch[:, 10:18, 10:18] = True
+    z = np.zeros((1, G, G), bool)
+    z[0, 10:18, 10:18] = True
+    ws = np.ones((G, G), bool)
+    boxes = T._zoom_boxes_from_mask(ch, z, ws)
+    assert len(boxes) == 1
+    b = boxes[0]
+    assert (b[2] - b[0]) * (b[3] - b[1]) <= 0.55
+
+    # Wide 2-cluster task (left pick + right place) splits into 2 tight crops
+    ch2 = np.zeros((2, G, G), bool)
+    ch2[:, 4:10, 2:8] = True
+    ch2[:, 18:26, 22:30] = True
+    boxes2 = T._zoom_boxes_from_mask(ch2, np.zeros((0, G, G), bool), ws)
+    assert len(boxes2) == 2
+    for b in boxes2:
+        assert (b[2] - b[0]) * (b[3] - b[1]) <= T.ZOOM_MAX_AREA
+
+
+
+

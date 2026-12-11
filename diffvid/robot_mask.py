@@ -32,14 +32,8 @@ def _keyframe_indices(n, n_mid=4):
 
 def _motion_envelope(frames):
     """Exposure-invariant per-pixel 92nd-percentile motion across the clip."""
-    n = len(frames)
-    step = max(1, n // 32)
-    sub = frames[::step].astype(np.float32)
-    if len(sub) < 2:
-        return np.zeros(frames.shape[1:3], np.float32)
-    df = np.diff(sub, axis=0)
-    df -= np.median(df, axis=(1, 2), keepdims=True)
-    return np.percentile(np.abs(df).mean(-1), 92, axis=0)
+    from .world.plates import _frame_motion_envelope
+    return _frame_motion_envelope(frames)
 
 
 def _propagate_keyframes_to_grid(kf_idx, kf_masks, frames, grid=16):

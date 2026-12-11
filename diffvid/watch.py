@@ -330,7 +330,7 @@ class WatchSession:
                     ))
             return claims, (raw_end if raw_end is not None else wb["end_plate"])
         from . import teach
-        s = teach.run_state(frames, fps=self.fps, mask_model=self._mask_model, fine=self.small_parts)
+        s = teach.run_state(frames, fps=self.fps, mask_model=self._mask_model, fine=self.small_parts, align_model=self.model)
         claims = teach.check(
             self.model,
             s,

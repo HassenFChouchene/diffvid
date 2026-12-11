@@ -115,7 +115,7 @@ def diff_badge(shown, gated=False, verdict="PASS"):
 
 def _steps(it, path, sa=0, sb=0):
     """First and last path step of an item (for the timeline)."""
-    if it["kind"] in SPATIAL_KINDS:
+    if it["kind"] in SPATIAL_KINDS and "step" in it and "end_step" in it:
         return [int(it["step"]), int(it["end_step"])]
     if it["kind"] in ("OBJECT", "OBJECT OK"):
         s = [n for n, p in enumerate(path) if p[1] >= it["b_frame"] - sb] or [len(path) - 1]
