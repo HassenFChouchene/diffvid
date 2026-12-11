@@ -652,5 +652,39 @@ def test_auto_region_zoom_boxes_and_gating():
         assert (b[2] - b[0]) * (b[3] - b[1]) <= T.ZOOM_MAX_AREA
 
 
+def test_start_as_end_zoom_auto_calibration(monkeypatch):
+    """Start-as-End pseudo-failure calibration stays at 5 cells on big objects and tightens to 2 cells on tiny objects."""
+    rng_z = np.random.default_rng(42)
+    BG = unit(rng_z.normal(size=D))
+    OBJ = rng_z.normal(size=D)
+    OBJ = unit(OBJ - float(np.dot(OBJ, BG)) * BG)  # orthogonal -> cosine distance = 1.0
+    img_e = np.random.default_rng(1).integers(20, 200, (64, 64, 3), dtype=np.uint8)
+    img_s = img_e.copy()
+    img_s[0, 0, 0] = 255  # tag start vs end for mock extractor
+    ones = np.ones((G, G), bool)
+
+    def _run_case(obj_size):
+        def _fake_zoom(img_rgb, valid_g, zboxes):
+            F = np.tile(BG, (G, G, 1)).astype(np.float32)
+            if int(img_rgb[0, 0, 0]) == 255:  # start image has unpicked object of size obj_size
+                F[12:12 + obj_size, 12:12 + 1] = OBJ
+            return [F for _ in zboxes], [ones.copy() for _ in zboxes]
+
+        monkeypatch.setattr(T, "_zoom_crops_feats", _fake_zoom)
+        ch = np.zeros((3, G, G), bool)
+        ch[:, 10:18, 10:18] = True
+        states = [dict(start_img=img_s, end_img=img_e, valid_s=ones, valid_e=ones) for _ in range(3)]
+        return T._learn_region_zoom(states, ch, np.zeros((0, G, G), bool), ones)
+
+    # Big object (6 zoomed cells) -> stays conservative at zoom_min_cells == 5
+    big = _run_case(6)
+    assert int(big["zoom_min_cells"][0]) == 5
+
+    # Tiny object (2 zoomed cells) -> auto-tightens to zoom_min_cells == 2
+    tiny = _run_case(2)
+    assert int(tiny["zoom_min_cells"][0]) == 2
+
+
+
 
 

@@ -76,7 +76,7 @@ ZOOM_MAX_AREA = 0.72     # only zoom when workspace box covers <=72% of frame (m
 ZOOM_WIN = 1             # +-1 zoomed cell tolerance (finer than coarse WIN=2)
 ZOOM_FLOOR = 0.48        # minimum zoomed end-state cosine distance floor (prevents minor shadow/edge false alarms)
 ZOOM_MARGIN = 0.08       # leave-one-out margin above worst held-out good run
-ZOOM_MIN_CELLS = 5       # >=5 zoomed cells (~1.5-2 coarse cells: catches thin pipettes/screws cleanly)
+ZOOM_MIN_CELLS = 5       # default zoomed min cells (auto-calibrated down to 2-4 via Start-as-End pseudo-failures when task objects are small)
 
 
 # ---------------------------------------------------------------- auto ECC camera-drift alignment
@@ -217,7 +217,10 @@ def _zoom_crops_feats(img_rgb: np.ndarray, valid_g: np.ndarray, zboxes: list[lis
 
 
 def _learn_region_zoom(states: list[dict], changed: np.ndarray, zones: np.ndarray, workspace: np.ndarray) -> dict:
-    """Learn high-resolution zoomed 32x32 DINOv2 end-state banks over 1-2 tight active object crops."""
+    """Learn high-resolution zoomed 32x32 DINOv2 end-state banks over 1-2 tight active object crops.
+    Self-calibrates (min_cells, floor, margin) per crop using each demo's own start_img as a Start-as-End
+    pseudo-failure: stays conservative (5 cells, 0.48 floor) on large objects, and automatically tightens
+    down to 2-4 cells / lower floor only when the task's actual unpicked object is small or low-contrast."""
     if not REGION_ZOOM or len(states) < 2 or any(s.get("end_img") is None for s in states):
         return {}
     if float(np.std(states[0]["end_img"])) < 5.0:
@@ -226,16 +229,24 @@ def _learn_region_zoom(states: list[dict], changed: np.ndarray, zones: np.ndarra
     if not zboxes:
         return {}
     n, k_z = len(states), len(zboxes)
-    all_zf = [[] for _ in range(k_z)]
-    all_zv = [[] for _ in range(k_z)]
+    all_zf, all_zv = [[] for _ in range(k_z)], [[] for _ in range(k_z)]
+    has_start = all(s.get("start_img") is not None and s.get("valid_s") is not None for s in states)
+    all_zsf, all_zsv = ([[] for _ in range(k_z)], [[] for _ in range(k_z)]) if has_start else (None, None)
     for s in states:
         fs, vs = _zoom_crops_feats(s["end_img"], s["valid_e"], zboxes)
         for ci in range(k_z):
             all_zf[ci].append(fs[ci])
             all_zv[ci].append(vs[ci])
+        if has_start:
+            sfs, svs = _zoom_crops_feats(s["start_img"], s["valid_s"], zboxes)
+            for ci in range(k_z):
+                all_zsf[ci].append(sfs[ci])
+                all_zsv[ci].append(svs[ci])
 
     k3 = np.ones((3, 3), np.uint8)
-    kept_boxes, kept_zf, kept_zv, kept_thr = [], [], [], []
+    # Ordered from most conservative to most sensitive: only tighten if Start-as-End proves this task's object needs it
+    cand_cfgs = [(5, ZOOM_FLOOR), (4, ZOOM_FLOOR), (3, ZOOM_FLOOR), (2, ZOOM_FLOOR), (3, 0.42), (2, 0.42)]
+    kept_boxes, kept_zf, kept_zv, kept_thr, kept_mc = [], [], [], [], []
     for ci in range(k_z):
         ZF, ZV = all_zf[ci], all_zv[ci]
         loo_list = []
@@ -244,18 +255,55 @@ def _learn_region_zoom(states: list[dict], changed: np.ndarray, zones: np.ndarra
                                  [ZV[k] for k in range(n) if k != r], win=ZOOM_WIN)
             loo_list.append(np.where(ZV[r] & (sim > -0.5), np.clip(1.0 - sim, 0.0, 1.0), 0.0))
         loo = np.stack(loo_list)
-        def _has_fp(m):
+        loo_max_dil = cv2.dilate(loo.max(0), k3)
+        loo_others_dil = [cv2.dilate(np.delete(loo, r, 0).max(0), k3) for r in range(n)]
+
+        sfail = None
+        if has_start:
+            ZSF, ZSV = all_zsf[ci], all_zsv[ci]
+            sf_list = []
             for r in range(n):
-                bar = np.maximum(cv2.dilate(np.delete(loo, r, 0).max(0), k3) + m, ZOOM_FLOOR)
-                if _components((loo[r] > bar) & ZV[r], min_cells=ZOOM_MIN_CELLS):
-                    return True
-            return False
-        mz = next((m for m in np.arange(ZOOM_MARGIN, 1.0, 0.02) if not _has_fp(m)), None)
-        if mz is not None:
+                sim = window_max_sim(ZSF[r], [ZF[k] for k in range(n) if k != r],
+                                     [ZV[k] for k in range(n) if k != r], win=ZOOM_WIN)
+                sf_list.append(np.where(ZSV[r] & (sim > -0.5), np.clip(1.0 - sim, 0.0, 1.0), 0.0))
+            sfail = np.stack(sf_list)
+
+        def _min_safe_margin(mc, fl):
+            for m in np.arange(ZOOM_MARGIN, 1.0, 0.02):
+                fp = False
+                for r in range(n):
+                    bar_r = np.maximum(loo_others_dil[r] + m, fl)
+                    if _components((loo[r] > bar_r) & ZV[r], min_cells=mc):
+                        fp = True
+                        break
+                if not fp:
+                    return float(m)
+            return None
+
+        best_cfg = None
+        best_caught = -1
+        for mc, fl in cand_cfgs:
+            mz = _min_safe_margin(mc, fl)
+            if mz is None:
+                continue
+            bar = np.maximum(loo_max_dil + mz, fl).astype(np.float32)
+            if sfail is None:
+                best_cfg = (mc, bar)
+                break
+            caught = sum(1 for r in range(n) if _components((sfail[r] > bar) & ZSV[r], min_cells=mc))
+            if best_cfg is None or caught > best_caught:
+                best_caught = caught
+                best_cfg = (mc, bar)
+            if caught == n:
+                break
+
+        if best_cfg is not None:
+            mc_sel, bar_sel = best_cfg
             kept_boxes.append(zboxes[ci])
             kept_zf.append(np.stack(ZF).astype(np.float16))
             kept_zv.append(np.stack(ZV))
-            kept_thr.append(np.maximum(cv2.dilate(loo.max(0), k3) + mz, ZOOM_FLOOR).astype(np.float32))
+            kept_thr.append(bar_sel)
+            kept_mc.append(int(mc_sel))
     if not kept_boxes:
         return {}
     return dict(
@@ -263,6 +311,7 @@ def _learn_region_zoom(states: list[dict], changed: np.ndarray, zones: np.ndarra
         Z_bank=np.stack(kept_zf, axis=0),                # (K, n, G, G, D)
         Zv_bank=np.stack(kept_zv, axis=0),               # (K, n, G, G)
         zoom_thr=np.stack(kept_thr, axis=0),             # (K, G, G)
+        zoom_min_cells=np.array(kept_mc, np.int32),      # (K,) self-calibrated per crop
     )
 
 
@@ -273,6 +322,7 @@ def _check_region_zoom(model: dict, s: dict, claims: list[dict], zones: np.ndarr
     zboxes = [list(map(float, b)) for b in model["zoom_boxes"]]
     zfs, zvs = _zoom_crops_feats(s["end_img"], s["valid_e"], zboxes)
     zsfs = _zoom_crops_feats(s["start_img"], s["valid_s"], zboxes)[0] if (ignore_distractors and s.get("start_img") is not None) else None
+    z_mcs = model.get("zoom_min_cells")
 
     out = []
     zone_any = np.any(zones, axis=0) if len(zones) else np.zeros((G, G), bool)
@@ -280,13 +330,14 @@ def _check_region_zoom(model: dict, s: dict, claims: list[dict], zones: np.ndarr
         Z_bank = list(model["Z_bank"][ci].astype(np.float32))
         Zv_bank = list(model["Zv_bank"][ci].astype(bool))
         z_thr = model["zoom_thr"][ci].astype(np.float32)
+        mc = int(z_mcs[ci]) if (z_mcs is not None and ci < len(z_mcs)) else ZOOM_MIN_CELLS
         zf, zv = zfs[ci], zvs[ci]
         sim = window_max_sim(zf, Z_bank, Zv_bank, win=ZOOM_WIN)
         dist = np.where(zv & (sim > -0.5), np.clip(1.0 - sim, 0.0, 1.0), 0.0)
         z_ch = np.clip(1.0 - (zsfs[ci] * zf).sum(-1), 0.0, 2.0) if zsfs is not None else None
         hits = (dist > z_thr) & zv
         zw, zh = zbox[2] - zbox[0], zbox[3] - zbox[1]
-        for comp in _components(hits, min_cells=ZOOM_MIN_CELLS):
+        for comp in _components(hits, min_cells=mc):
             cb = _box(comp)
             fb = [
                 round(zbox[0] + cb[0] * zw, 4),
