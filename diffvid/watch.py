@@ -214,6 +214,9 @@ class WatchSession:
         out_dir: Path | None = None,
         webhook_url: str | None = None,
         checker: Callable[[np.ndarray], tuple[list[dict], np.ndarray]] | None = None,
+        mask_model=None,
+        match_model=None,
+        w_refs: list[dict] | None = None,
         log=print,
     ):
         self.model = model
@@ -227,6 +230,9 @@ class WatchSession:
         self.log_path = (self.out_dir / "events.jsonl") if self.out_dir is not None else None
         self.webhook_url = webhook_url
         self._custom_checker = checker
+        self._mask_model = mask_model
+        self._match_model = match_model
+        self._w_refs = w_refs
         self._log = log
 
         self._lock = threading.Lock()
@@ -307,8 +313,24 @@ class WatchSession:
     def _run_check(self, frames: np.ndarray) -> tuple[list[dict], np.ndarray]:
         if self._custom_checker is not None:
             return self._custom_checker(frames)
+        raw_end = np.asarray(frames[-1]) if len(frames) else None
+        if self._match_model is not None and self._w_refs:
+            from .world.changes import extract_world_changes
+            wb = extract_world_changes(frames, use_robot_mask=True, mask_model=self._mask_model)
+            out = self._match_model(self._w_refs, wb)
+            claims = []
+            if out["flagged"]:
+                for f in out["findings"]:
+                    claims.append(dict(
+                        kind=f["kind"],
+                        type="failure",
+                        box=f.get("box"),
+                        text=f.get("detail", ""),
+                        evidence=f"EventMatchNet m6 score={out['score']:.2f}",
+                    ))
+            return claims, (raw_end if raw_end is not None else wb["end_plate"])
         from . import teach
-        s = teach.run_state(frames, fps=self.fps, fine=self.small_parts)
+        s = teach.run_state(frames, fps=self.fps, mask_model=self._mask_model, fine=self.small_parts)
         claims = teach.check(
             self.model,
             s,
@@ -316,8 +338,7 @@ class WatchSession:
             ignore_distractors=self.ignore_distractors,
         )
         # Always display the real final camera frame so the main object is never hidden by robot-mask compositing
-        raw_end = np.asarray(frames[-1]) if len(frames) else s["end_img"]
-        return claims, raw_end
+        return claims, (raw_end if raw_end is not None else s["end_img"])
 
     def process_cycle_sync(self, cycle: dict, source_label: str = "live") -> dict:
         """Inspect one completed cycle synchronously and update shift telemetry + logs."""
@@ -686,6 +707,12 @@ def _stream_recorded_runs(
     speed: float,
     loop: bool,
 ) -> None:
+    """Replay pre-segmented recorded videos / LeRobot episodes live to the HMI.
+
+    Each recorded clip is streamed frame-by-frame to the MJPEG feed (showing real motion
+    telemetry) and submitted once as a complete cycle when the clip ends, so slow
+    multi-step industrial arms (e.g. 35s UR5e sorting) are never chopped mid-cycle.
+    """
     from .core import load_run
     period = 1.0 / max(fps * max(speed, 0.1), 0.5)
     while not session._stop_event.is_set():
@@ -694,24 +721,27 @@ def _stream_recorded_runs(
                 break
             frames = load_run(spec, fps=fps, cam=cam or "side")
             det.reset()
-            emitted = False
+            prev_g = None
+            t_start = time.time()
             for f in frames:
                 if session._stop_event.is_set():
                     break
                 rgb = np.asarray(f)
-                cyc = det.push(rgb)
-                session.update_live_frame(rgb, det.state, det.last_motion)
-                if cyc is not None:
-                    session.submit_cycle(cyc, source_label=str(spec))
-                    emitted = True
+                g = _to_small_gray(rgb)
+                mot = _frame_motion(prev_g, g) if prev_g is not None else 0.0
+                prev_g = g
+                session.update_live_frame(rgb, "ACTIVE", mot)
                 time.sleep(period)
-            if not emitted and len(frames) >= 2 and not session._stop_event.is_set():
+            if len(frames) >= 2 and not session._stop_event.is_set():
+                session.update_live_frame(np.asarray(frames[-1]), "SETTLED", 0.0)
                 dur = round(len(frames) / max(fps, 1.0), 2)
                 session.submit_cycle(
-                    dict(frames=np.asarray(frames), start_ts=time.time() - dur, end_ts=time.time(), duration_s=dur),
+                    dict(frames=np.asarray(frames), start_ts=t_start, end_ts=time.time(), duration_s=dur),
                     source_label=str(spec),
                 )
             session.wait_idle(timeout=60.0)
+            if len(frames):
+                session.update_live_frame(np.asarray(frames[-1]), "IDLE", 0.0)
             time.sleep(min(1.5, 1.5 / max(speed, 0.5)))
         if not loop:
             break
@@ -737,12 +767,37 @@ def main_watch(argv=None) -> int:
     ap.add_argument("--min-cycle-sec", type=float, default=1.5, help="minimum active cycle length (seconds)")
     ap.add_argument("--small-parts", action="store_true", help="enable fine-grid small-part checking")
     ap.add_argument("--ignore-distractors", action="store_true", help="ignore unchanged non-task tabletop distractors")
+    ap.add_argument("--mask-model", default=None, help="trained RobotMaskNet (m5) checkpoint for fast robot cut-out")
+    ap.add_argument("--match-model", default=None, help="trained EventMatchNet (m6) checkpoint for sub-second QA")
+    ap.add_argument("--match-thr", type=float, default=0.50, help="EventMatchNet failure threshold (default: 0.50)")
     ap.add_argument("--speed", type=float, default=1.0, help="replay speed multiplier for recorded sources")
     ap.add_argument("--loop", action="store_true", help="loop recorded sources continuously")
     args = ap.parse_args(argv)
 
     from . import teach
+    from .cli import _spot
     model = teach.load(args.model)
+    mm = None
+    if args.mask_model:
+        print(f"[watch] loading trained RobotMaskNet (m5): {args.mask_model}", flush=True)
+        mm = _spot().mask_model(args.mask_model)
+    mtm, w_refs = None, None
+    if args.match_model:
+        from .core import load_run
+        from .world.changes import extract_world_changes
+        print(f"[watch] loading trained EventMatchNet (m6): {args.match_model}", flush=True)
+        mtm = _spot().match_model(args.match_model, thr=args.match_thr)
+        ref_specs = model.get("meta", {}).get("runs") or []
+        if not ref_specs:
+            raise SystemExit("[watch] --match-model requires model['meta']['runs'] reference paths in the .teach file.")
+        t_ref = time.perf_counter()
+        ref_cam = args.cam or model.get("meta", {}).get("cam") or "side"
+        w_refs = [
+            extract_world_changes(load_run(r, fps=args.fps, cam=ref_cam), use_robot_mask=True, mask_model=mm)
+            for r in ref_specs
+        ]
+        print(f"[watch] encoded {len(w_refs)} reference run(s) for m6 in {time.perf_counter() - t_ref:.2f}s", flush=True)
+
     session = WatchSession(
         model=model,
         station_name=args.station,
@@ -751,6 +806,9 @@ def main_watch(argv=None) -> int:
         ignore_distractors=args.ignore_distractors,
         out_dir=args.out,
         webhook_url=args.webhook,
+        mask_model=mm,
+        match_model=mtm,
+        w_refs=w_refs,
     )
     det = CycleDetector(
         fps=args.fps,

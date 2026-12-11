@@ -307,6 +307,8 @@ def build_plates(frames, use_robot_mask=True, mask_model=None):
         end_plate=end_clean,
         valid_world=valid_world,
         robot_cov=robot_cov,
+        start_robot_mask=rmasks[0],
+        end_robot_mask=rmasks[-1],
         raw_start=frames[0],
         raw_end=frames[-1],
     )

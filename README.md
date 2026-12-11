@@ -10,9 +10,9 @@ See where a new policy checkpoint behaves differently from your good runs: on ev
 
 [Example reports](https://hassenfchouchene.github.io/diffvid/demo/)
 
-<img src="https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_hero_spin_table.gif" width="680" alt="Top: taught good demo. Bottom-left: unseen good run (PASS). Bottom-right: failed run where the cube is knocked onto the table and the basket stays empty (FAIL).">
+<img src="https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/hero_ur5e_sort.gif" width="720" alt="Universal Robots UR5e industrial cube sorting: unseen good run (PASS) vs failed policy rollout caught with INCOMPLETE, WRONG LAYOUT, and WRONG STATE boxes (FAIL).">
 
-<sub>Top: a taught good demo. Bottom-left: an unseen good run (PASS). Bottom-right: a failed run where the cube is knocked onto the table and never reaches the basket (FAIL).</sub>
+<sub>Universal Robots UR5e industrial sorting (taught from 6 good demos): unseen good run (<b>PASS</b>) vs failed rollout caught automatically (<b>FAIL</b>) — zero labels, zero VLM, 100% local GPU.</sub>
 
 </div>
 
@@ -79,8 +79,24 @@ Some things to know:
 - If `teach` reports `0 fixed end-state region(s)`, that is normal when objects return to their start spot or end in varying places — `check` still watches the workspace for `UNEXPECTED` leftovers and timing shifts.
 - Every run gets PASS or FAIL and its own HTML report with both videos playing in sync.
   The exit code is 1 when a run fails, so you can use it in CI.
+- `--ignore-distractors` (passed to `check` or `watch`) ignores unchanged tabletop distractors that were already present in the start frame and do not match the task objects.
 - `--objects` (passed to both `teach` and `check`) also follows every object the robot moves with SAM 2.1. It catches more
   (wrong bin, dropped, still in the gripper, low-contrast items) but is about 4 times slower and fails more good runs on busy scenes.
+
+## Live workcell QA (`diffvid watch`)
+
+Monitor a fixed-camera workcell continuously with an Operator HMI, structured JSONL audit logs, cycle snapshots, and webhook alerts:
+
+```bash
+# live USB webcam or RTSP IP camera
+diffvid watch task.teach --source 0 --port 8080 --out logs/
+diffvid watch task.teach --source rtsp://camera/stream --webhook http://plc-gateway/hook --port 8080
+
+# replay a folder of recorded episodes or a Hugging Face LeRobot dataset
+diffvid watch task.teach --source eval_runs/ --speed 2.0 --loop --port 8080
+```
+
+Open `http://127.0.0.1:8080` for the live MJPEG feed, PASS/FAIL shift yield, annotated defect snapshots, and `/api/status` telemetry.
 
 ## What it reports
 
@@ -102,12 +118,14 @@ A **difference** is shown but the run still passes: `SLOWER`, `FASTER`, `SLOW ST
 
 | | |
 | :---: | :---: |
-| ![Two grocery items put into the wrong bins](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_groceries_wrong_bin.gif) | ![The red cup ends next to the target cup](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_glasses_not_placed.gif) |
-| Two grocery items go into each other's bins. `WRONG TARGET` twice and `WRONG LAYOUT`. | An ACT policy puts the red cup next to the target cup. `NOT PLACED` and `SLOW STEP`. |
-| ![The block slides off the turntable and out of view](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_spin_dropped.gif) | ![Two unseen good runs that both pass](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_glasses_good_pass.gif) |
-| The block slides off the turntable and out of view. `DROPPED` at 9.6 s and `INCOMPLETE` for the basket. | Two unseen good runs with the cup in different spots and arm paths. Both PASS. |
-| ![The cube is dropped and the run ends early](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_spin_ends_early.gif) | ![A knocked cup and a slow step](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_glasses_unexpected.gif) |
-| The cube is dropped at 5.6 s. `DROPPED`, `INCOMPLETE`, `ENDS EARLY` and `MORE TIME`. | A knocked cup and a step 4.3 s slower than normal. `UNEXPECTED`, `NOT PLACED`, `SLOW STEP`. |
+| ![Franka Emika Panda rope shaping failure](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/hero_franka_rope.gif) | ![Dual-arm ALOHA ball-in-bowl failure](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/hero_aloha_ball.gif) |
+| **Franka Emika Panda** (TU Munich FIPER): deformable rope shaping — catches `WRONG STATE` and stuck-arm `INCOMPLETE`. | **Dual-Arm ALOHA** (`oopsie-data.com`): ball-in-bowl — flags `OBJECT LOST` at the exact drop second. |
+| ![SO-101 mini-golf putting](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/hero_golf_putting.gif) | ![Two grocery items put into the wrong bins](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_groceries_wrong_bin.gif) |
+| **SO-101 Mini-Golf**: clean green turf vs missed white ball — single surgical `UNEXPECTED` box on every miss. | Two grocery items go into each other's bins. `WRONG TARGET` twice and `WRONG LAYOUT`. |
+| ![The red cup ends next to the target cup](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_glasses_not_placed.gif) | ![The block slides off the turntable and out of view](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_spin_dropped.gif) |
+| An ACT policy puts the red cup next to the target cup. `NOT PLACED` and `SLOW STEP`. | The block slides off the turntable and out of view. `DROPPED` at 9.6 s and `INCOMPLETE` for the basket. |
+| ![Two unseen good runs that both pass](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_glasses_good_pass.gif) | ![A knocked cup and a slow step](https://raw.githubusercontent.com/HassenFChouchene/diffvid/main/docs/v1_glasses_unexpected.gif) |
+| Two unseen good runs with the cup in different spots and arm paths. Both PASS. | A knocked cup and a step 4.3 s slower than normal. `UNEXPECTED`, `NOT PLACED`, `SLOW STEP`. |
 
 The glasses runs come from a dataset that was not used while building the tool.
 
@@ -223,13 +241,13 @@ ViFailback and MolmoAct; check their licences before reusing those videos.
 
 Models: DINOv2, Grounding DINO tiny, SAM 2.1 small and LocoTrack-S, all Apache-2.0.
 
-## For teams
+## For teams & DiffVid Edge Pro
 
-If you train robot policies and want to know what changed between checkpoints:
+The core CLI (`diffvid`) is Apache-2.0 open source. If you run production robot workcells (UR, Franka, KUKA, ALOHA) or high-volume policy evals:
 
-- **Pilot:** we run diffvid on your evaluation videos and report where and when the new checkpoint differs.
-- **Setup:** help with `teach`, `check` and `batch` on your own cell and cameras.
-- **Support:** fixes and tuning for your tasks.
+- **Free 5-video audit:** send 3 good + 2 failed fixed-camera clips from your cell and receive an interactive HTML failure report within 24 hours (runs 100% offline).
+- **DiffVid Edge Pro:** distilled 3.8 MB robot-cutout model (replaces Grounding DINO + SAM 2.1, **3.4× less VRAM at 1.27 GB**, faster per-cycle QA), on-prem Docker deployment, live Operator HMI, and PLC/webhook integration.
+- **Pilots & tuning:** 4-week on-site or remote pilot tuned to your cameras, lighting, and tasks.
 
 Get in touch through the contact links on [the author's GitHub profile](https://github.com/HassenFChouchene).
 

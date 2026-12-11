@@ -56,7 +56,7 @@ DEPTH_MULT = 1.1     # depth bar = worst held-out good run x 1.1 (the convention
 LAYOUT_STRONG = 1.45 # strong 4x4 spatial rearrangement ratio that triggers WRONG LAYOUT on its own
 CONTENT_STRONG = 1.45 # strong order-invariant (k=1) content shift ratio that triggers WRONG LAYOUT on its own
 LAYOUT_FLOOR = 0.035 # minimum 4x4 cosine bar (prevents 97%+ identical rigid placements firing WRONG LAYOUT)
-CONTENT_FLOOR = 0.035 # minimum 1x1 cosine bar (prevents 96.5%+ identical content firing WRONG LAYOUT)
+CONTENT_FLOOR = 0.065 # minimum 1x1 cosine bar (prevents 93.5%+ identical content under tiny camera tilt firing WRONG LAYOUT)
 ZONE_VIS_MIN = 0.65  # minimum unoccluded share of a region required before flagging INCOMPLETE
 SELF_BG = True       # within-frame self-background check under cross-session lighting shifts (off when lighting matches)
 SELF_BG_K = 8        # distant static background anchors used per cell
@@ -167,11 +167,14 @@ def run_state(run, fps=10, cam="side", mask_model=None, log=None, fine=False, sp
                    else cv2.resize(np.asarray(rob[-1], np.float32), frames.shape[2:0:-1], interpolation=cv2.INTER_LINEAR) >= 0.2)
     else:
         from .world.plates import _frame_motion_envelope, _sample_indices
-        pl = _sharp_plates(frames, mask_model=mask_model)
         idx = _sample_indices(len(frames))
+        if len(idx) == 0 or int(idx[-1]) != len(frames) - 1:
+            idx = np.append(idx, len(frames) - 1).astype(int)
         env = _frame_motion_envelope(frames)
-        cover = np.asarray(mask_model(frames, idx, env)).any(0).astype(np.float32)
-        arm_end = np.asarray(mask_model(frames, [len(frames) - 1], env))[0]
+        ms = np.asarray(mask_model(frames, idx, env), dtype=bool)
+        pl = _sharp_plates(frames, kf_masks=(idx, ms))
+        cover = ms.any(0).astype(np.float32)
+        arm_end = ms[-1]
     reach = cv2.resize(cover, (G, G), interpolation=cv2.INTER_AREA) >= 0.2
     F0, F1 = patch_tokens_reg_layers([pl["start_plate"], pl["end_plate"]], layers=OBJ_LAYERS)
     out = dict(S=_fuse(F0), E=_fuse(F1), valid_s=_grid(pl["valid_start"]), valid_e=_grid(pl["valid_end"]),
