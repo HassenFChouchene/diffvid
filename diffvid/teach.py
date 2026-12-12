@@ -1202,10 +1202,333 @@ def teach(states, runs=(), task="", log=print, bad_states=None):
             log(f"contrastive teaching: learned {len(contra['contra_thr'])} failure detector(s) from {len(bad_states)} bad run(s) (0 LOO false alarms)")
     align_ref = (np.median(np.stack([s["start_img"] for s in states]), axis=0).astype(np.uint8)
                  if all(s.get("start_img") is not None for s in states) else states[0]["end_img"])
+    end_imgs = (np.stack([s["end_img"] for s in states], axis=0).astype(np.uint8)
+                if all(s.get("end_img") is not None and s["end_img"].shape == states[0]["end_img"].shape for s in states) else None)
+    extra_imgs = dict(end_imgs=end_imgs) if end_imgs is not None else {}
     return dict(meta=meta, E_bank=np.stack(E_bank).astype(np.float16), Ve_bank=np.stack(Ve_bank),
                 zones=np.stack(zones) if zones else np.zeros((0, G, G), bool), obj_desc=obj_desc.astype(np.float16),
                 obj_zone=obj_zone, task_obj_bank=task_obj_bank, left_thr=left_thr, left_thr_raw=left_thr_raw, workspace=workspace, S_small=np.stack([_pool(s["S"]) for s in states]).astype(np.float16),
-                preview=states[0]["end_img"], align_ref=align_ref, **fine, **depth, **spots, **look, **self_bg, **zoom, **arm_end_cfg, **contra)
+                preview=states[0]["end_img"], align_ref=align_ref, **extra_imgs, **fine, **depth, **spots, **look, **self_bg, **zoom, **arm_end_cfg, **contra)
+
+
+def _fit_contra_on_feats(GF, GV, BF, BV, cbox, is_zoomed):
+    """Fit a single LOO-verified good-vs-bad direction on `(N, h, w, D)` good & `(K, h, w, D)` bad features."""
+    n = len(GF)
+    if n < 2 or len(BF) < 1:
+        return None
+    v_common = (GV.mean(0) >= 0.5) & (BV.mean(0) >= 0.5)
+    if int(v_common.sum()) < 4:
+        return None
+    g_mean = GF.mean(0).astype(np.float32)
+    g_mean /= np.maximum(np.linalg.norm(g_mean, axis=-1, keepdims=True), 1e-8)
+    g_var = (1.0 - (GF * g_mean[None]).sum(-1)).max(0)
+    b_diff = (1.0 - (BF * g_mean[None]).sum(-1)).mean(0)
+    score_map = np.where(v_common, b_diff - g_var, -1e9)
+    flat_vals = score_map[v_common]
+    k_top = max(4, min(int(0.20 * len(flat_vals)), 64))
+    thr_cell = float(np.partition(flat_vals, -k_top)[-k_top])
+    fmask = v_common & (score_map >= thr_cell)
+    if int(fmask.sum()) < 4:
+        return None
+
+    def _pool_m(F_arr, V_arr):
+        out_u = []
+        for i in range(len(F_arr)):
+            m = fmask & V_arr[i]
+            v = F_arr[i][m].mean(0) if m.any() else F_arr[i][fmask].mean(0)
+            v = v.astype(np.float32)
+            v /= max(float(np.linalg.norm(v)), 1e-8)
+            out_u.append(v)
+        return np.stack(out_u, axis=0)
+
+    u_g = _pool_m(GF, GV)
+    u_b = _pool_m(BF, BV)
+    u_b_mean = u_b.mean(0)
+    u_b_mean /= max(float(np.linalg.norm(u_b_mean)), 1e-8)
+
+    s_good_loo = []
+    for r in range(n):
+        ug_other = np.delete(u_g, r, axis=0).mean(0)
+        ug_other /= max(float(np.linalg.norm(ug_other)), 1e-8)
+        w_r = ug_other - u_b_mean
+        wn = float(np.linalg.norm(w_r))
+        if wn < 1e-6:
+            s_good_loo.append(-1.0)
+            continue
+        w_r /= wn
+        s_good_loo.append(float(np.dot(u_g[r], w_r)))
+
+    ug_all = u_g.mean(0)
+    ug_all /= max(float(np.linalg.norm(ug_all)), 1e-8)
+    w_full = ug_all - u_b_mean
+    wn = float(np.linalg.norm(w_full))
+    if wn < 1e-6:
+        return None
+    w_full /= wn
+    s_bad_max = float((u_b @ w_full).max())
+    s_good_min = float(min(s_good_loo))
+    if s_good_min <= s_bad_max + 0.08 or s_bad_max >= -0.05:
+        return None
+    gap = s_good_min - s_bad_max
+    thr = min(-0.02, s_good_min - 0.60 * gap)
+    return dict(box=cbox, w=w_full.astype(np.float32), mask=fmask, thr=float(thr),
+                good_min=s_good_min, bad_sc=s_bad_max, zoomed=bool(is_zoomed))
+
+
+def update_model(model: dict, add_good: list[dict] = (), add_bad: list[dict] = (),
+                 add_good_runs: list[str] = (), log=print) -> dict:
+    """Incrementally update an existing `.teach` model with new good runs (`--add-good`) and/or
+    new known failure runs (`--add-bad`) without needing the original training videos."""
+    m = dict(model)
+    meta = json.loads(json.dumps(model["meta"]))
+    m["meta"] = meta
+    zones = list(m["zones"].astype(bool)) if len(m.get("zones", ())) else []
+    zone_any = np.any(zones, axis=0) if zones else np.zeros((G, G), bool)
+    near_zone = (cv2.dilate(zone_any.astype(np.uint8), np.ones((2 * WIN + 1, 2 * WIN + 1), np.uint8)) > 0
+                 if zone_any.any() else np.zeros((G, G), bool))
+    workspace = m["workspace"].astype(bool) if "workspace" in m else np.ones((G, G), bool)
+    k3 = np.ones((3, 3), np.uint8)
+    k_left = np.ones((2 * WIN + 1, 2 * WIN + 1), np.uint8)
+
+    # 1. Incremental --add-good: expand banks and recompute exact Leave-One-Out thresholds
+    if add_good:
+        E_bank = list(m["E_bank"].astype(np.float32)) + [s["E"].astype(np.float32) for s in add_good]
+        Ve_bank = list(m["Ve_bank"].astype(bool)) + [s["valid_e"].astype(bool) for s in add_good]
+        n = len(E_bank)
+        m["E_bank"] = np.stack(E_bank).astype(np.float16)
+        m["Ve_bank"] = np.stack(Ve_bank)
+        if "S_small" in m and all(s.get("S") is not None for s in add_good):
+            m["S_small"] = np.concatenate(
+                [m["S_small"], np.stack([_pool(s["S"]) for s in add_good]).astype(np.float16)], axis=0
+            )
+
+        # Recompute LOO left_thr & left_thr_raw
+        loo, loo_raw = np.zeros((n, G, G), np.float32), np.zeros((n, G, G), np.float32)
+        for r in range(n):
+            others = [k for k in range(n) if k != r]
+            d = 1.0 - window_max_sim(E_bank[r], [E_bank[k] for k in others], [Ve_bank[k] for k in others])
+            loo[r] = np.where(Ve_bank[r], _box3_smooth(d, Ve_bank[r])[0], 0.0)
+            loo_raw[r] = np.where(Ve_bank[r], d, 0.0)
+        m["left_thr"] = np.maximum(cv2.dilate(loo.max(0), k_left) + LEFT_MARGIN, LEFT_FLOOR).astype(np.float32)
+        if n >= 3:
+            def _spots_u(mg):
+                for r in range(n):
+                    bar = np.maximum(cv2.dilate(np.delete(loo_raw, r, 0).max(0), k3) + mg, LEFT_FLOOR)
+                    if _components((loo_raw[r] > bar) & Ve_bank[r] & ~near_zone, min_cells=SMALL_CELLS):
+                        return True
+                return False
+            sm = next((mg for mg in np.arange(LEFT_MARGIN, 1.0, 0.01) if not _spots_u(mg)), None)
+            if sm is not None:
+                m["left_thr_raw"] = np.maximum(cv2.dilate(loo_raw.max(0), k3) + sm, LEFT_FLOOR).astype(np.float32)
+
+        # Update zone fill ranges
+        for s in add_good:
+            ch = _changed(s)
+            for z, zm in enumerate(zones):
+                meta["zones"][z]["fills"].append(int((ch & zm).sum()))
+                if (ch & zm).any():
+                    meta["zones"][z]["receives_in"] = int(meta["zones"][z]["receives_in"]) + 1
+
+        # Update zone_layouts / zone_contents LOO bars
+        if "zone_layouts" in m and zones:
+            L_new = np.stack([[zone_layout(s["E"], s["valid_e"], zm, k=4) for zm in zones] for s in add_good])
+            L1_new = np.stack([[zone_layout(s["E"], s["valid_e"], zm, k=1) for zm in zones] for s in add_good])
+            L = np.concatenate([m["zone_layouts"].astype(np.float32), L_new], axis=0)
+            L1 = np.concatenate([m["zone_contents"].astype(np.float32), L1_new], axis=0)
+            bars, c_bars = [], []
+            for z in range(len(zones)):
+                sims = L[:, z] @ L[:, z].T
+                bars.append(round(float(max(1.0 - np.max(np.delete(sims[r], r)) for r in range(len(L)))) * DEPTH_MULT, 4))
+                s1 = L1[:, z] @ L1[:, z].T
+                c_bars.append(round(float(max(1.0 - np.max(np.delete(s1[r], r)) for r in range(len(L1)))) * DEPTH_MULT, 4))
+            m["zone_layouts"] = L.astype(np.float16)
+            m["zone_contents"] = L1.astype(np.float16)
+            meta["zone_look_bar"] = bars
+            meta["zone_content_bar"] = c_bars
+
+        # Update REGION_ZOOM banks + LOO thresholds
+        if "Z_bank" in m and "zoom_boxes" in m and all(s.get("end_img") is not None for s in add_good):
+            zboxes = [list(map(float, b)) for b in m["zoom_boxes"]]
+            k_z = len(zboxes)
+            z_mcs = m.get("zoom_min_cells")
+            new_zf, new_zv = [[] for _ in range(k_z)], [[] for _ in range(k_z)]
+            for s in add_good:
+                fs, vs = _zoom_crops_feats(s["end_img"], s["valid_e"], zboxes)
+                for ci in range(k_z):
+                    new_zf[ci].append(fs[ci])
+                    new_zv[ci].append(vs[ci])
+            upd_zf, upd_zv, upd_thr = [], [], []
+            for ci in range(k_z):
+                ZF = list(m["Z_bank"][ci].astype(np.float32)) + new_zf[ci]
+                ZV = list(m["Zv_bank"][ci].astype(bool)) + new_zv[ci]
+                mc = int(z_mcs[ci]) if (z_mcs is not None and ci < len(z_mcs)) else ZOOM_MIN_CELLS
+                loo_z = np.stack([
+                    np.where(ZV[r] & (sim > -0.5), np.clip(1.0 - sim, 0.0, 1.0), 0.0)
+                    for r in range(len(ZF))
+                    for sim in [window_max_sim(ZF[r], [ZF[k] for k in range(len(ZF)) if k != r],
+                                               [ZV[k] for k in range(len(ZF)) if k != r], win=ZOOM_WIN)]
+                ])
+                loo_max_d = cv2.dilate(loo_z.max(0), k3)
+                loo_oth = [cv2.dilate(np.delete(loo_z, r, 0).max(0), k3) for r in range(len(ZF))]
+                mz = next((float(mg) for mg in np.arange(ZOOM_MARGIN, 1.0, 0.02)
+                           if not any(_components((loo_z[r] > np.maximum(loo_oth[r] + mg, ZOOM_FLOOR)) & ZV[r], min_cells=mc)
+                                      for r in range(len(ZF)))), ZOOM_MARGIN)
+                upd_zf.append(np.stack(ZF).astype(np.float16))
+                upd_zv.append(np.stack(ZV))
+                upd_thr.append(np.maximum(loo_max_d + mz, ZOOM_FLOOR).astype(np.float32))
+            m["Z_bank"] = np.stack(upd_zf, axis=0)
+            m["Zv_bank"] = np.stack(upd_zv, axis=0)
+            m["zoom_thr"] = np.stack(upd_thr, axis=0)
+
+        # Update arm_end_union if present
+        if "arm_end_union" in m:
+            u_ae = m["arm_end_union"].astype(bool)
+            for s in add_good:
+                ae = s.get("arm_end")
+                if ae is not None:
+                    if ae.shape != u_ae.shape:
+                        ae = cv2.resize(ae.astype(np.uint8), (u_ae.shape[1], u_ae.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+                    u_ae = u_ae | ae.astype(bool)
+            m["arm_end_union"] = u_ae
+
+        # Re-verify existing contrastive detectors so newly added good runs never false-alarm
+        if "contra_boxes" in m and len(m["contra_boxes"]):
+            keep_idx = []
+            c_thrs = m["contra_thr"].astype(np.float32).copy()
+            c_gmin = m["contra_good_min"].astype(np.float32).copy()
+            c_bsc = m["contra_bad_sc"].astype(np.float32)
+            for ci in range(len(c_thrs)):
+                cbox = [float(x) for x in m["contra_boxes"][ci]]
+                fmask = m["contra_mask"][ci].astype(bool)
+                w_vec = m["contra_w"][ci].astype(np.float32)
+                is_z = bool(m["contra_zoomed"][ci])
+                min_new = float(c_gmin[ci])
+                for s in add_good:
+                    if is_z and s.get("end_img") is not None:
+                        fs, vs = _zoom_crops_feats(s["end_img"], s["valid_e"], [cbox])
+                        F_c, V_c = fs[0], vs[0]
+                    else:
+                        F_c, V_c = s["E"], s["valid_e"].astype(bool)
+                    mk = fmask & V_c
+                    if int(mk.sum()) >= 2:
+                        u = F_c[mk].mean(0).astype(np.float32)
+                        u /= max(float(np.linalg.norm(u)), 1e-8)
+                        min_new = min(min_new, float(np.dot(u, w_vec)))
+                c_gmin[ci] = min_new
+                if min_new <= float(c_bsc[ci]) + 0.06:
+                    continue                                        # no longer cleanly separates good from bad -> drop
+                c_thrs[ci] = min(float(c_thrs[ci]), min(-0.02, min_new - 0.60 * (min_new - float(c_bsc[ci]))))
+                keep_idx.append(ci)
+            if keep_idx:
+                for k in ("contra_boxes", "contra_w", "contra_mask", "contra_bad_sc", "contra_zoomed"):
+                    m[k] = m[k][keep_idx]
+                m["contra_thr"] = c_thrs[keep_idx]
+                m["contra_good_min"] = c_gmin[keep_idx]
+                meta["n_contrastive"] = len(keep_idx)
+            else:
+                for k in ("contra_boxes", "contra_w", "contra_mask", "contra_thr", "contra_good_min", "contra_bad_sc", "contra_zoomed"):
+                    m.pop(k, None)
+                meta.pop("n_contrastive", None)
+
+        if "end_imgs" in m and all(s.get("end_img") is not None for s in add_good):
+            ref_hw = m["end_imgs"].shape[1:3]
+            app_imgs = [cv2.resize(s["end_img"], (ref_hw[1], ref_hw[0]), interpolation=cv2.INTER_AREA)
+                        if s["end_img"].shape[:2] != ref_hw else s["end_img"] for s in add_good]
+            m["end_imgs"] = np.concatenate([m["end_imgs"], np.stack(app_imgs, axis=0).astype(np.uint8)], axis=0)
+        meta["n_runs"] = n
+        meta["runs"] = list(meta.get("runs", [])) + [str(r) for r in (add_good_runs or [f"added_good_{i + 1}" for i in range(len(add_good))])]
+        if log:
+            log(f"updated model with +{len(add_good)} good run(s) -> {n} total good runs (LOO thresholds recalibrated)")
+
+    # 2. Incremental --add-bad: fit LOO-verified contrastive detectors (no original videos needed!)
+    if add_bad:
+        E_bank = list(m["E_bank"].astype(np.float32))
+        Ve_bank = list(m["Ve_bank"].astype(bool))
+        n = len(E_bank)
+        new_dets = []
+        # Fast exact path: when compact end_imgs are stored in .teach, reuse _learn_contrastive() for full tight-crop zoom!
+        if "end_imgs" in m and len(m["end_imgs"]) == n and all(bs.get("end_img") is not None for bs in add_bad):
+            pseudo_good = [dict(E=E_bank[r], valid_e=Ve_bank[r], end_img=m["end_imgs"][r]) for r in range(n)]
+            c_res = _learn_contrastive(pseudo_good, add_bad, workspace, zones)
+            if c_res:
+                for i in range(len(c_res["contra_boxes"])):
+                    new_dets.append(dict(
+                        box=[float(x) for x in c_res["contra_boxes"][i]],
+                        w=c_res["contra_w"][i].astype(np.float32),
+                        mask=c_res["contra_mask"][i].astype(bool),
+                        thr=float(c_res["contra_thr"][i]),
+                        good_min=float(c_res["contra_good_min"][i]),
+                        bad_sc=float(c_res["contra_bad_sc"][i]),
+                        zoomed=bool(c_res["contra_zoomed"][i]),
+                    ))
+        else:
+            loo_maps = [
+                np.where(Ve_bank[r], 1.0 - window_max_sim(E_bank[r], [E_bank[k] for k in range(n) if k != r],
+                                                          [Ve_bank[k] for k in range(n) if k != r]), 0.0)
+                for r in range(n)
+            ]
+            loo_max_map = np.stack(loo_maps).max(0)
+            has_zoom = "Z_bank" in m and "zoom_boxes" in m and len(m["zoom_boxes"]) > 0
+            zboxes = [list(map(float, b)) for b in m["zoom_boxes"]] if has_zoom else []
+            for bs in add_bad:
+                bd = 1.0 - window_max_sim(bs["E"], E_bank, Ve_bank)
+                excess = np.where(bs["valid_e"].astype(bool) & workspace, bd - loo_max_map, 0.0)
+                py, px = np.unravel_index(int(np.argmax(excess)), excess.shape)
+                py_n, px_n = (py + 0.5) / G, (px + 0.5) / G
+                det = None
+                if has_zoom and bs.get("end_img") is not None:
+                    best_ci = next((ci for ci, zb in enumerate(zboxes)
+                                    if zb[0] - 0.05 <= px_n <= zb[2] + 0.05 and zb[1] - 0.05 <= py_n <= zb[3] + 0.05), None)
+                    if best_ci is not None:
+                        zb = zboxes[best_ci]
+                        GF, GV = m["Z_bank"][best_ci].astype(np.float32), m["Zv_bank"][best_ci].astype(bool)
+                        bfs, bvs = _zoom_crops_feats(bs["end_img"], bs["valid_e"], [zb])
+                        det = _fit_contra_on_feats(GF, GV, np.stack([bfs[0]]), np.stack([bvs[0]]), zb, is_zoomed=True)
+                if det is None:
+                    half = max(4, G // 6)
+                    y0, y1 = max(0, py - half), min(G, py + half + 1)
+                    x0, x1 = max(0, px - half), min(G, px + half + 1)
+                    cbox = [round(x0 / G, 4), round(y0 / G, 4), round(x1 / G, 4), round(y1 / G, 4)]
+                    GF = np.stack([e[y0:y1, x0:x1] for e in E_bank])
+                    GV = np.stack([v[y0:y1, x0:x1] for v in Ve_bank])
+                    d_raw = _fit_contra_on_feats(GF, GV, np.stack([bs["E"][y0:y1, x0:x1]]),
+                                                 np.stack([bs["valid_e"][y0:y1, x0:x1]]), cbox, is_zoomed=False)
+                    if d_raw is not None:
+                        mask_g = np.zeros((G, G), dtype=bool)
+                        mask_g[y0:y1, x0:x1] = d_raw["mask"]
+                        d_raw["mask"] = mask_g
+                        det = d_raw
+                if det is not None:
+                    new_dets.append(det)
+
+        if new_dets:
+            existing = []
+            if "contra_boxes" in m and len(m["contra_boxes"]):
+                for i in range(len(m["contra_boxes"])):
+                    existing.append(dict(
+                        box=[float(x) for x in m["contra_boxes"][i]],
+                        w=m["contra_w"][i].astype(np.float32),
+                        mask=m["contra_mask"][i].astype(bool),
+                        thr=float(m["contra_thr"][i]),
+                        good_min=float(m["contra_good_min"][i]),
+                        bad_sc=float(m["contra_bad_sc"][i]),
+                        zoomed=bool(m["contra_zoomed"][i]),
+                    ))
+            all_dets = (existing + new_dets)[-6:]
+            m["contra_boxes"] = np.array([d["box"] for d in all_dets], dtype=np.float32)
+            m["contra_w"] = np.stack([d["w"] for d in all_dets], axis=0).astype(np.float32)
+            m["contra_mask"] = np.stack([d["mask"] for d in all_dets], axis=0)
+            m["contra_thr"] = np.array([d["thr"] for d in all_dets], dtype=np.float32)
+            m["contra_good_min"] = np.array([d["good_min"] for d in all_dets], dtype=np.float32)
+            m["contra_bad_sc"] = np.array([d["bad_sc"] for d in all_dets], dtype=np.float32)
+            m["contra_zoomed"] = np.array([d["zoomed"] for d in all_dets], dtype=bool)
+            meta["n_contrastive"] = len(all_dets)
+            if log:
+                log(f"contrastive update: added {len(new_dets)} failure detector(s) -> {len(all_dets)} total (0 LOO false alarms)")
+        elif log:
+            log("contrastive update: no new cleanly separable failure detector found (kept existing model intact)")
+
+    return m
 
 
 def _patch_mat(img_rgb):
@@ -1353,16 +1676,29 @@ def pick_ref(model, s):
 
 def save(model, path):
     ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(model["preview"], cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80])
+    extra = {}
+    if model.get("end_imgs") is not None and len(model["end_imgs"]) > 0:
+        ei = model["end_imgs"]
+        strip = np.concatenate([cv2.cvtColor(im, cv2.COLOR_RGB2BGR) for im in ei], axis=1)
+        _, sjpg = cv2.imencode(".jpg", strip, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        extra["end_strip"] = np.frombuffer(sjpg, np.uint8)
+        extra["end_strip_n"] = np.array(len(ei), dtype=np.int32)
     with open(path, "wb") as fh:          # open file handle: numpy keeps the name (no '.npz' appended)
         np.savez_compressed(fh, meta=np.array(json.dumps(model["meta"])), preview=np.frombuffer(jpg, np.uint8),
-                            **{k: v for k, v in model.items() if isinstance(v, np.ndarray) and k != "preview"})
+                            **extra,
+                            **{k: v for k, v in model.items() if isinstance(v, np.ndarray) and k not in ("preview", "end_imgs")})
 
 
 def load(path):
     z = np.load(path, allow_pickle=False)
-    m = {k: z[k] for k in z.files if k not in ("meta", "preview")}
+    m = {k: z[k] for k in z.files if k not in ("meta", "preview", "end_strip", "end_strip_n")}
     m["meta"] = json.loads(str(z["meta"]))
     m["preview"] = cv2.cvtColor(cv2.imdecode(z["preview"], cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+    if "end_strip" in z.files and "end_strip_n" in z.files:
+        n_im = int(z["end_strip_n"])
+        strip = cv2.cvtColor(cv2.imdecode(z["end_strip"], cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+        if n_im > 0 and strip.shape[1] % n_im == 0:
+            m["end_imgs"] = np.stack(np.split(strip, n_im, axis=1), axis=0)
     return m
 
 
@@ -2215,6 +2551,44 @@ def main_teach(argv):
                          for i, (r, s) in enumerate(zip(runs, states), 1)], rep)
     prof_note = f"timing: {model['meta']['timing']['profile']} (keep alongside .teach); " if model["meta"].get("timing") else ""
     print(f"wrote {args.out}  ({prof_note}teach report: {rep})")
+    return 0
+
+
+def main_update(argv):
+    ap = _args("diffvid update", lambda ap: (
+        ap.add_argument("model", help="existing .teach file written by 'diffvid teach'"),
+        ap.add_argument("--add-good", nargs="+", default=None,
+                        help="new good run(s) to absorb (eliminates false alarms / adapts to new variation)"),
+        ap.add_argument("--add-bad", nargs="+", default=None,
+                        help="new known failure run(s) to lock onto via contrastive learning"),
+        ap.add_argument("--out", default=None,
+                        help="output .teach file (default: overwrite the input .teach file in place)")))
+    args = ap.parse_args(argv)
+    if not args.add_good and not args.add_bad:
+        raise SystemExit("update needs --add-good and/or --add-bad")
+    model = load(args.model)
+    fps = model["meta"].get("fps", args.fps)
+    cam = args.cam if args.cam is not None else model["meta"].get("cam")
+    mm = _mask(args)
+    add_good_states, add_good_runs = [], []
+    if args.add_good:
+        add_good_runs = expand_runs(args.add_good, args.episodes)
+        for i, r in enumerate(add_good_runs, 1):
+            print(f"[+good {i}/{len(add_good_runs)}] {r}", flush=True)
+            add_good_states.append(run_state(r, fps=fps, cam=cam, mask_model=mm, fine=False, spec=r, align_model=model))
+    add_bad_states = []
+    if args.add_bad:
+        add_bad_runs = expand_runs(args.add_bad)
+        for i, r in enumerate(add_bad_runs, 1):
+            print(f"[+bad {i}/{len(add_bad_runs)}] {r}", flush=True)
+            add_bad_states.append(run_state(r, fps=fps, cam=cam, mask_model=mm, fine=False, spec=r, align_model=model))
+    updated = update_model(model, add_good=add_good_states, add_bad=add_bad_states, add_good_runs=add_good_runs)
+    out_path = args.out or args.model
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    save(updated, out_path)
+    print(f"wrote {out_path} ({updated['meta']['n_runs']} good runs"
+          + (f", {updated['meta']['n_contrastive']} contrastive detector(s)" if updated["meta"].get("n_contrastive") else "")
+          + ")")
     return 0
 
 

@@ -819,6 +819,50 @@ def test_contrastive_bad_teaching_and_roundtrip(tmp_path):
     assert any(c["kind"] in ("KNOWN FAILURE", "WRONG STATE", "WRONG LAYOUT", "UNEXPECTED") for c in cl_bad), f"missed bad run: {cl_bad}"
 
 
+def test_incremental_update_add_good_and_add_bad(tmp_path):
+    """diffvid update (--add-good / --add-bad) absorbs new valid variation to eliminate false alarms
+    and locks onto new failure modes without needing the original training videos."""
+    rng = np.random.default_rng(303)
+    ALT_OBJ = unit(rng.normal(size=D))
+    BAD_OBJ = unit(0.75 * APPLE + 0.66 * unit(rng.normal(size=D)))
+
+    def mk_run(obj, dst=(20, 12), jitter=0.03):
+        s = run([(APPLE, (12, 12))], [(obj, dst)])
+        s["E"] = s["E"] + jitter * rng.normal(size=s["E"].shape).astype(np.float32)
+        s["E"] /= np.maximum(np.linalg.norm(s["E"], axis=-1, keepdims=True), 1e-8)
+        return s
+
+    # Initial model from 3 good runs
+    m = T.teach([mk_run(APPLE) for _ in range(3)], log=None)
+    p = tmp_path / "inc.teach"
+    T.save(m, p)
+    m = T.load(p)
+
+    # 1) New valid variation (ALT_OBJ) initially fails -> --add-good fixes it with 0 false alarms
+    s_var = mk_run(ALT_OBJ)
+    assert T.check(m, s_var) != []
+    m = T.update_model(m, add_good=[s_var], add_good_runs=["var1.mp4"], log=None)
+    T.save(m, p)
+    m = T.load(p)
+    assert m["meta"]["n_runs"] == 4
+    assert T.check(m, mk_run(ALT_OBJ)) == []
+    assert T.check(m, mk_run(APPLE)) == []
+
+    # 2) --add-bad on a saved model (no original videos!) locks onto BAD_OBJ while keeping good runs green
+    m2 = T.teach([mk_run(APPLE) for _ in range(4)], log=None)
+    p2 = tmp_path / "inc_bad.teach"
+    T.save(m2, p2)
+    m2 = T.load(p2)
+    m2 = T.update_model(m2, add_bad=[mk_run(BAD_OBJ)], log=None)
+    T.save(m2, p2)
+    m2 = T.load(p2)
+    assert "contra_boxes" in m2 and len(m2["contra_boxes"]) >= 1
+    assert not any(c["kind"] == "KNOWN FAILURE" for c in T.check(m2, mk_run(APPLE)))
+    cl_bad = T.check(m2, mk_run(BAD_OBJ))
+    assert any(c["kind"] in ("KNOWN FAILURE", "WRONG STATE", "WRONG LAYOUT", "UNEXPECTED") for c in cl_bad)
+
+
+
 
 
 

@@ -222,9 +222,9 @@ def main(argv=None):
         return main_calibrate(argv[1:])
     if argv and argv[0] == "batch":
         return main_batch(argv[1:])
-    if argv and argv[0] in ("teach", "check"):         # learn the task from good runs, then check any run
+    if argv and argv[0] in ("teach", "check", "update"): # learn, check, or incrementally update a task model
         from . import teach
-        return (teach.main_teach if argv[0] == "teach" else teach.main_check)(argv[1:])
+        return {"teach": teach.main_teach, "check": teach.main_check, "update": teach.main_update}[argv[0]](argv[1:])
     if argv and argv[0] == "watch":                    # live fixed-camera workcell QA & cycle monitor
         from . import watch
         return watch.main_watch(argv[1:])
@@ -235,6 +235,7 @@ def main(argv=None):
         epilog=(
             "commands:\n"
             "  diffvid teach GOOD... --out task.teach         learn a task from a few good runs\n"
+            "  diffvid update task.teach --add-good/--add-bad incrementally improve a taught model\n"
             "  diffvid check task.teach RUNS... --out c.html  check new runs against a taught task\n"
             "  diffvid watch task.teach --source 0            live fixed-camera workcell QA & HMI\n"
             "  diffvid batch A B --out dashboard/             compare two folders or datasets\n"
