@@ -862,6 +862,39 @@ def test_incremental_update_add_good_and_add_bad(tmp_path):
     assert any(c["kind"] in ("KNOWN FAILURE", "WRONG STATE", "WRONG LAYOUT", "UNEXPECTED") for c in cl_bad)
 
 
+def test_multi_camera_teach_check_and_roundtrip(tmp_path):
+    """Multi-camera fusion saves/loads as a single .teach bundle, passes when all cameras pass,
+    and catches a failure visible in only one camera while tagging which camera saw it."""
+    OBJ2 = unit(np.random.default_rng(77).normal(size=D))
+    demos_c1 = [run([(APPLE, (12, 12))], [(APPLE, (20, 12))]) for _ in range(3)]
+    demos_c2 = [run([(OBJ2, (10, 10))], [(OBJ2, (22, 18))]) for _ in range(3)]
+    bundle = T.teach_multi({"cam1": demos_c1, "cam2": demos_c2}, runs=["ep0", "ep1", "ep2"], log=None)
+
+    p = tmp_path / "multi.teach"
+    T.save(bundle, p)
+    loaded = T.load(p)
+    assert loaded.get("multi_cam") is True
+    assert loaded["cams"] == ["cam1", "cam2"]
+
+    # 1) Both cameras good -> PASS
+    ok_c1 = run([(APPLE, (12, 12))], [(APPLE, (20, 12))])
+    ok_c2 = run([(OBJ2, (10, 10))], [(OBJ2, (22, 18))])
+    assert T.check_multi(loaded, {"cam1": ok_c1, "cam2": ok_c2}) == []
+
+    # 2) cam1 looks good, cam2 sees failure (object left behind) -> FAIL tagged [cam2]
+    bad_c2 = run([(OBJ2, (10, 10))], [(OBJ2, (10, 10))])
+    cl = T.check_multi(loaded, {"cam1": ok_c1, "cam2": bad_c2})
+    assert len(cl) >= 1
+    assert all(c["cam"] == "cam2" and c["text"].startswith("[cam2]") for c in cl)
+
+    # 3) Multi-camera HTML report renders cleanly
+    html_p = tmp_path / "multi.html"
+    T.write_multi_report(loaded, [dict(name="ep_fail", claims=cl, end_imgs={"cam1": ok_c1["end_img"], "cam2": bad_c2["end_img"]})], html_p)
+    txt = html_p.read_text(encoding="utf-8")
+    assert "cam1" in txt and "cam2" in txt and "FAIL" in txt
+
+
+
 
 
 

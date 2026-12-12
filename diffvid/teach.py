@@ -1674,32 +1674,102 @@ def pick_ref(model, s):
     return runs[int(np.argmax(sims))]
 
 
-def save(model, path):
+def _pack_submodel(model, prefix=""):
+    """Serialize a single-camera model dict into a flat dict of numpy arrays (with optional key prefix)."""
     ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(model["preview"], cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80])
-    extra = {}
+    out = {f"{prefix}preview": np.frombuffer(jpg, np.uint8)}
     if model.get("end_imgs") is not None and len(model["end_imgs"]) > 0:
         ei = model["end_imgs"]
         strip = np.concatenate([cv2.cvtColor(im, cv2.COLOR_RGB2BGR) for im in ei], axis=1)
         _, sjpg = cv2.imencode(".jpg", strip, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        extra["end_strip"] = np.frombuffer(sjpg, np.uint8)
-        extra["end_strip_n"] = np.array(len(ei), dtype=np.int32)
+        out[f"{prefix}end_strip"] = np.frombuffer(sjpg, np.uint8)
+        out[f"{prefix}end_strip_n"] = np.array(len(ei), dtype=np.int32)
+    for k, v in model.items():
+        if isinstance(v, np.ndarray) and k not in ("preview", "end_imgs"):
+            out[f"{prefix}{k}"] = v
+    return out
+
+
+def _unpack_submodel(z, meta, prefix=""):
+    """Deserialize a single-camera model from an npz archive using optional key prefix."""
+    skip = {f"{prefix}meta", f"{prefix}preview", f"{prefix}end_strip", f"{prefix}end_strip_n"}
+    m = {}
+    for k in z.files:
+        if prefix and not k.startswith(prefix):
+            continue
+        if k in skip:
+            continue
+        m[k[len(prefix):]] = z[k]
+    m["meta"] = meta
+    m["preview"] = cv2.cvtColor(cv2.imdecode(z[f"{prefix}preview"], cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+    es_k, esn_k = f"{prefix}end_strip", f"{prefix}end_strip_n"
+    if es_k in z.files and esn_k in z.files:
+        n_im = int(z[esn_k])
+        strip = cv2.cvtColor(cv2.imdecode(z[es_k], cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+        if n_im > 0 and strip.shape[1] % n_im == 0:
+            m["end_imgs"] = np.stack(np.split(strip, n_im, axis=1), axis=0)
+    return m
+
+
+def save(model, path):
+    if model.get("multi_cam"):
+        cams = list(model["cams"])
+        meta = dict(model["meta"], multi_cam=True, cams=cams,
+                    sub_metas={c: model["models"][c]["meta"] for c in cams})
+        arrays = {"meta": np.array(json.dumps(meta))}
+        for ci, c in enumerate(cams):
+            arrays.update(_pack_submodel(model["models"][c], prefix=f"cam{ci}__"))
+        with open(path, "wb") as fh:
+            np.savez_compressed(fh, **arrays)
+        return
+    arrays = {"meta": np.array(json.dumps(model["meta"]))}
+    arrays.update(_pack_submodel(model, prefix=""))
     with open(path, "wb") as fh:          # open file handle: numpy keeps the name (no '.npz' appended)
-        np.savez_compressed(fh, meta=np.array(json.dumps(model["meta"])), preview=np.frombuffer(jpg, np.uint8),
-                            **extra,
-                            **{k: v for k, v in model.items() if isinstance(v, np.ndarray) and k not in ("preview", "end_imgs")})
+        np.savez_compressed(fh, **arrays)
 
 
 def load(path):
     z = np.load(path, allow_pickle=False)
-    m = {k: z[k] for k in z.files if k not in ("meta", "preview", "end_strip", "end_strip_n")}
-    m["meta"] = json.loads(str(z["meta"]))
-    m["preview"] = cv2.cvtColor(cv2.imdecode(z["preview"], cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
-    if "end_strip" in z.files and "end_strip_n" in z.files:
-        n_im = int(z["end_strip_n"])
-        strip = cv2.cvtColor(cv2.imdecode(z["end_strip"], cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
-        if n_im > 0 and strip.shape[1] % n_im == 0:
-            m["end_imgs"] = np.stack(np.split(strip, n_im, axis=1), axis=0)
-    return m
+    meta = json.loads(str(z["meta"]))
+    if meta.get("multi_cam"):
+        cams = list(meta["cams"])
+        sub_metas = meta["sub_metas"]
+        models = {c: _unpack_submodel(z, sub_metas[c], prefix=f"cam{ci}__") for ci, c in enumerate(cams)}
+        return dict(multi_cam=True, cams=cams, models=models, meta=meta)
+    return _unpack_submodel(z, meta, prefix="")
+
+
+def teach_multi(states_by_cam: dict[str, list[dict]], runs=(), task="", log=print,
+                bad_states_by_cam: dict[str, list[dict]] | None = None) -> dict:
+    """Teach a multi-camera bundle from synchronized fixed cameras (each view learns its own LOO bars)."""
+    cams = list(states_by_cam.keys())
+    if len(cams) < 2:
+        raise ValueError("teach_multi needs at least 2 cameras")
+    models = {}
+    for c in cams:
+        clog = (lambda msg, _c=c: log(f"[{_c}] {msg}")) if log else None
+        bads = (bad_states_by_cam or {}).get(c) or []
+        models[c] = teach(states_by_cam[c], runs=runs, task=task, log=clog, bad_states=bads)
+    n = len(states_by_cam[cams[0]])
+    meta = dict(version=2, multi_cam=True, cams=cams, task=task, runs=[str(x) for x in runs], n_runs=n)
+    return dict(multi_cam=True, cams=cams, models=models, meta=meta)
+
+
+def check_multi(bundle: dict, states_by_cam: dict[str, dict], small_parts: bool = False,
+                ignore_distractors: bool = False) -> list[dict]:
+    """Check a multi-camera run against a multi-camera `.teach` bundle; fuses all views and tags each claim with its camera."""
+    claims = []
+    for c in bundle["cams"]:
+        if c not in states_by_cam:
+            continue
+        sub_claims = check(bundle["models"][c], states_by_cam[c],
+                           small_parts=small_parts, ignore_distractors=ignore_distractors)
+        for cl in sub_claims:
+            cl = dict(cl)
+            cl["cam"] = c
+            cl["text"] = f"[{c}] {cl['text']}"
+            claims.append(cl)
+    return claims
 
 
 def _align_eval_to_demo(model, s, min_shift_px: float = 3.0):
@@ -2446,12 +2516,68 @@ or a mid-run moment unlike the good runs at a spot that changed for good. Mid-ru
     Path(out).write_text(page, encoding="utf-8")
 
 
+def write_multi_report(bundle, results, out):
+    """Self-contained HTML summary for multi-camera checks: shows all camera views side-by-side per run."""
+    import html as H
+    cams = bundle["cams"]
+    meta = bundle["meta"]
+    cards = []
+    li = lambda c: f"<li><b>{H.escape(c['kind'])}</b> {H.escape(c['text'])}<br><span class=ev>{H.escape(c['evidence'])}</span></li>"
+    for r in results:
+        fl = [c for c in r["claims"] if c.get("type", "failure") in ("failure", "error")]
+        df = [c for c in r["claims"] if c.get("type", "failure") == "difference"]
+        items = (("<li class=hd>Failed</li>" + "".join(map(li, fl)) if fl else "")
+                 + ("<li class=hd>Differs from the good runs</li>" + "".join(map(li, df)) if df else "")) \
+            or "<li class=ok>all cameras match the good runs: nothing to report</li>"
+        imgs_html = []
+        end_imgs = r.get("end_imgs") or {}
+        hrefs = r.get("hrefs") or {}
+        for c in cams:
+            if c not in end_imgs or end_imgs[c] is None:
+                continue
+            c_fl = [x for x in fl if x.get("cam") == c]
+            sub_m = bundle["models"][c]
+            b64 = _b64(draw(end_imgs[c], c_fl, sub_m["meta"]["zones"], sub_m.get("workspace")))
+            if hrefs.get(c):
+                h_url = H.escape(hrefs[c])
+                vlink = f" &middot; <a href='{h_url}'>open video report &rarr;</a>"
+                img_el = f"<a href='{h_url}'><img src='data:image/jpeg;base64,{b64}'></a>"
+            else:
+                vlink = ""
+                img_el = f"<img src='data:image/jpeg;base64,{b64}'>"
+            imgs_html.append(f"<figure><figcaption>{H.escape(c)}{vlink}</figcaption>{img_el}</figure>")
+        state, tag = ("bad", f"FAIL ({len(fl)})") if fl else (("diff", f"PASS &middot; {len(df)} diff") if df else ("good", "PASS"))
+        cards.append(f"<section class='card {state}'><h2>{H.escape(r['name'])} <span class=tag>{tag}</span></h2>"
+                     f"<div class=cams>{''.join(imgs_html)}</div><ul>{items}</ul></section>")
+    page = f"""<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>diffvid check (multi-camera)</title><style>
+:root{{--bg:#f5f6f8;--card:#fff;--ink:#17202a;--muted:#5c6773;--line:#d9dee4}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#11151b;--card:#1a2029;--ink:#e6ebf0;--muted:#97a3b1;--line:#2c3644}}}}
+body{{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,Segoe UI,sans-serif}}
+main{{max-width:1200px;margin:0 auto;padding:16px;display:grid;gap:12px}}
+.card{{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px}}
+.card.bad{{border-left:5px solid #dc2626}} .card.good{{border-left:5px solid #16a34a}} .card.diff{{border-left:5px solid #d97706}}
+.hd{{list-style:none;font-weight:600;margin:6px 0 0 -18px}}
+h1{{font-size:20px;margin:0}} h2{{font-size:15px;margin:0 0 8px;word-break:break-all}}
+.cams{{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:8px}}
+figure{{margin:0;flex:1;min-width:260px;max-width:460px}} figcaption{{font-size:12px;color:var(--muted);margin-bottom:4px}}
+img{{width:100%;border-radius:6px;display:block}}
+ul{{margin:0;padding-left:18px}} li{{margin:4px 0}} .ev{{color:var(--muted);font-size:12.5px}}
+.ok{{color:#16a34a;list-style:none}} .tag{{font-weight:400;color:var(--muted);font-size:12.5px}} .muted{{color:var(--muted)}}
+</style></head><body><main>
+<section class=card><h1>diffvid check (multi-camera fusion)</h1><div class=muted>{H.escape(meta.get('task') or '')}</div>
+<p>Taught from {meta['n_runs']} good runs across {len(cams)} synchronized cameras: <b>{H.escape(', '.join(cams))}</b>. A run passes only when every camera view passes.</p></section>
+{''.join(cards)}
+</main></body></html>"""
+    Path(out).write_text(page, encoding="utf-8")
+
+
 def expand_runs(specs, episodes=None):
     """Videos, folders of videos, LeRobot datasets (local or Hub) or 'dataset#ep' -> list of run specs."""
     from .batch import _is_lerobot_dataset, _lerobot_total_episodes, _list_videos, parse_episodes
     out = []
     for s in specs:
-        if "#" in str(s) or Path(str(s)).is_file():
+        if "#" in str(s) or Path(str(s)).is_file() or ("," in str(s) and all(Path(p.strip()).is_file() for p in str(s).split(","))):
             out.append(str(s))
         elif _is_lerobot_dataset(s):
             eps = parse_episodes(episodes, total=None if episodes else _lerobot_total_episodes(s), default_limit=5)
@@ -2470,10 +2596,26 @@ def _args(prog, extra):
     ap.add_argument("--episodes", help="episodes / video indices to use, e.g. '0-4' (default: first 5 of a dataset)")
     ap.add_argument("--cam", default=None,
                     help="camera name for LeRobot datasets (default: auto-pick a fixed camera and list available ones)")
+    ap.add_argument("--cams", default=None,
+                    help="comma-separated fixed camera names for multi-camera fusion (e.g. 'logitech_1,logitech_2')")
     ap.add_argument("--fps", type=int, default=10)
     ap.add_argument("--mask-model", help="trained robot cut-out (separate package); default: Grounding DINO + SAM 2.1")
     extra(ap)
     return ap
+
+
+def _parse_cams(cams_str):
+    if not cams_str:
+        return []
+    return [c.strip() for c in str(cams_str).split(",") if c.strip()]
+
+
+def _cam_spec(run_spec, cam_idx, cam_name):
+    """Resolve (spec, cam) for either a LeRobot run (`dataset#ep`) or comma-separated paired videos (`a.mp4,b.mp4`)."""
+    if "," in str(run_spec) and "#" not in str(run_spec):
+        parts = [p.strip() for p in str(run_spec).split(",")]
+        return parts[cam_idx], None
+    return run_spec, cam_name
 
 
 def _mask(args):
@@ -2498,6 +2640,51 @@ def main_teach(argv):
     if len(runs) < 2:
         raise SystemExit(f"teach needs at least 2 good runs (3-5 recommended), got {len(runs)}")
     mm = _mask(args)
+    cams = _parse_cams(args.cams)
+    if len(cams) >= 2:
+        states_by_cam = {c: [] for c in cams}
+        for i, r in enumerate(runs, 1):
+            print(f"[{i}/{len(runs)}] {r} (cams: {', '.join(cams)})", flush=True)
+            for ci, c in enumerate(cams):
+                r_spec, r_cam = _cam_spec(r, ci, c)
+                states_by_cam[c].append(run_state(r_spec, fps=args.fps, cam=r_cam, mask_model=mm, fine=True))
+        bad_by_cam = None
+        if args.bad:
+            bad_runs = expand_runs(args.bad)
+            bad_by_cam = {c: [] for c in cams}
+            for i, r in enumerate(bad_runs, 1):
+                print(f"[bad {i}/{len(bad_runs)}] {r} (cams: {', '.join(cams)})", flush=True)
+                for ci, c in enumerate(cams):
+                    r_spec, r_cam = _cam_spec(r, ci, c)
+                    bad_by_cam[c].append(run_state(r_spec, fps=args.fps, cam=r_cam, mask_model=mm, fine=True))
+        first_spec = _cam_spec(runs[0], 0, cams[0])[0]
+        bundle = teach_multi(states_by_cam, runs=runs, task=task_text(first_spec), bad_states_by_cam=bad_by_cam)
+        bundle["meta"]["fps"] = args.fps
+        for c in cams:
+            bundle["models"][c]["meta"].update(fps=args.fps, cam=c)
+        if len(runs) >= 4:
+            print(f"learning the normal speed of every part of the task on primary camera '{cams[0]}' ...", flush=True)
+            try:
+                ms = {}
+                r0_list = [_cam_spec(r, 0, cams[0])[0] for r in runs]
+                c0 = _cam_spec(runs[0], 0, cams[0])[1]
+                tm = teach_timing(r0_list, args.fps, c0, str(Path(args.out).with_suffix(".profile.npz")), out_milestones=ms)
+                bundle["meta"]["timing"] = tm
+                if ms:
+                    bundle["models"][cams[0]].update(ms)
+                    bundle["models"][cams[0]]["meta"]["n_milestones"] = int(len(ms["milestone_bar"]))
+                ms_note = f", {len(ms['milestone_bar'])} mid-run milestone(s)" if ms else ""
+                print(f"normal active time {min(tm['active']):.1f}-{max(tm['active']):.1f} s{ms_note} (reference {r0_list[0]})")
+            except Exception as exc:
+                print(f"(timing not learnt: {exc})")
+        save(bundle, args.out)
+        rep = str(Path(args.out).with_suffix(".teach.html"))
+        write_multi_report(bundle, [
+            dict(name=f"good run {i}: {r}", claims=[], end_imgs={c: states_by_cam[c][i - 1]["end_img"] for c in cams})
+            for i, r in enumerate(runs, 1)
+        ], rep)
+        print(f"wrote {args.out} (multi-camera: {', '.join(cams)}; teach report: {rep})")
+        return 0
     states, logs = [], []
     for i, r in enumerate(runs, 1):
         print(f"[{i}/{len(runs)}] {r}", flush=True)
@@ -2568,6 +2755,98 @@ def main_update(argv):
         raise SystemExit("update needs --add-good and/or --add-bad")
     model = load(args.model)
     fps = model["meta"].get("fps", args.fps)
+    if model.get("multi_cam"):
+        cams = _parse_cams(args.cams) or list(model["cams"])
+        runs = expand_runs(args.runs, args.episodes)
+        mm = _mask(args)
+        out = Path(args.out)
+        results, ref_frames = [], {}
+        tm, tref = model["meta"].get("timing"), None
+        if tm:
+            from . import profile
+            from .core import check_floor, compare, fingerprints
+            try:
+                c0 = _cam_spec(runs[0], 0, cams[0])[1] if runs else cams[0]
+                fa_t = load_run(tm["ref"], fps=fps, cam=c0)
+                pp = Path(args.model).with_name(tm["profile"])
+                tref = (fa_t, fingerprints(fa_t), profile.load(pp) if pp.exists() else None)
+            except Exception as exc:
+                print(f"(timing check off: {exc})", flush=True)
+        for i, r in enumerate(runs, 1):
+            states_by_cam, frames_by_cam = {}, {}
+            try:
+                for ci, c in enumerate(cams):
+                    r_spec, r_cam = _cam_spec(r, ci, c)
+                    fb = load_run(r_spec, fps=fps, cam=r_cam)
+                    frames_by_cam[c] = fb
+                    states_by_cam[c] = run_state(fb, fps=fps, cam=r_cam, mask_model=mm, fine=args.small_parts,
+                                                 spec=r_spec, align_model=model["models"][c])
+                claims = check_multi(model, states_by_cam, small_parts=args.small_parts,
+                                     ignore_distractors=args.ignore_distractors)
+                info = ""
+                if tref and cams[0] in frames_by_cam:
+                    fa_t, A_fp, _ = tref
+                    B_fp = fingerprints(frames_by_cam[cams[0]])
+                    res = compare(A_fp, B_fp, fps=fps, fp="global", alike=tm.get("alike"), spatial=False)
+                    act = (res["trim_b"][1] - res["trim_b"][0]) / fps
+                    lo, hi = min(tm["active"]), max(tm["active"])
+                    slow_bar, fast_bar = tm.get("slow_bar", hi), tm.get("fast_bar", lo)
+                    info = f"active {act:.1f} s (good runs {lo:.1f}-{hi:.1f} s)"
+                    floor_items = check_floor(res, tm) if act > slow_bar else []
+                    if act > slow_bar:
+                        if act >= max(slow_bar * 1.35, hi * 1.75) or (act >= hi * 1.5 and floor_items):
+                            claims.append(dict(kind="TIMEOUT", cam=cams[0], box=None,
+                                               text=f"[{cams[0]}] active {act:.1f} s: stalled/timed out ({act / max(hi, 1e-6):.2f}x slowest good run {hi:.1f} s)",
+                                               evidence=f"good runs {lo:.1f}-{hi:.1f} s, bar {slow_bar:.1f} s"))
+                        else:
+                            claims.append(dict(kind="SLOWER", cam=cams[0], box=None,
+                                               text=f"[{cams[0]}] active {act:.1f} s: slower than every good run ({lo:.1f}-{hi:.1f} s)",
+                                               evidence=f"bar {slow_bar:.1f} s, learnt leave-one-out"))
+                    elif act < fast_bar:
+                        claims.append(dict(kind="FASTER", cam=cams[0], box=None,
+                                           text=f"[{cams[0]}] active {act:.1f} s: faster than every good run ({lo:.1f}-{hi:.1f} s)",
+                                           evidence=f"bar {fast_bar:.1f} s, learnt leave-one-out"))
+                    for mc in _check_milestones(model["models"][cams[0]], B_fp, res["trim_b"], fps=fps):
+                        mc["cam"] = cams[0]
+                        mc["text"] = f"[{cams[0]}] {mc['text']}"
+                        claims.append(mc)
+                for cl in claims:
+                    cl["type"] = "failure" if cl["kind"] in END_KINDS else "difference"
+                fails = [cl for cl in claims if cl["type"] == "failure"]
+                print(f"[{i}/{len(runs)}] {r}: " + (f"FAIL ({len(fails)})" if fails else "PASS")
+                      + (f", {len(claims) - len(fails)} difference(s)" if len(claims) > len(fails) else "")
+                      + (f" | {info}" if info else ""), flush=True)
+                for cl in sorted(claims, key=lambda x: x["type"] != "failure"):
+                    print(f"    {cl['kind']:10s} {cl['text']}  [{cl['evidence']}]")
+                hrefs = {}
+                for ci, c in enumerate(cams):
+                    try:
+                        sub_m = model["models"][c]
+                        ref_r = pick_ref(sub_m, states_by_cam[c])
+                        ref_spec, ref_cam = _cam_spec(ref_r, ci, c)
+                        rk = (c, ref_spec)
+                        if rk not in ref_frames:
+                            ref_frames[rk] = load_run(ref_spec, fps=fps, cam=ref_cam)
+                        c_end = [cl for cl in claims if cl.get("cam") == c and (cl["kind"] in END_KINDS or cl["kind"] == "ALREADY DONE")]
+                        vid = out.with_name(f"{out.stem}_{i:02d}_{_slug(r)}_{_slug(c)}.html")
+                        write_video_report(sub_m, ref_r, r, ref_frames[rk], frames_by_cam[c], c_end, vid, fps=fps,
+                                           ref_note=f"{c} view")
+                        hrefs[c] = vid.name
+                    except Exception as vexc:
+                        print(f"    (no video report for {c}: {vexc})", flush=True)
+                results.append(dict(name=r, claims=claims, end_imgs={c: states_by_cam[c]["end_img"] for c in cams}, hrefs=hrefs))
+            except Exception as exc:
+                results.append(dict(name=r, claims=[dict(kind="ERROR", type="error", text=str(exc), box=[0, 0, 0, 0], evidence="")], end_imgs={}))
+                print(f"[{i}/{len(runs)}] {r}: ERROR {exc}", flush=True)
+        write_multi_report(model, results, out)
+        failed = lambda x: any(c.get("type") in ("failure", "error") for c in x["claims"])
+        if args.json:
+            Path(args.json).write_text(json.dumps([dict(run=x["name"], failed=failed(x), claims=x["claims"]) for x in results], indent=1), encoding="utf-8")
+        n_bad = sum(1 for x in results if failed(x))
+        n_diff = sum(1 for x in results if x["claims"] and not failed(x))
+        n_ok = len(results) - n_bad - n_diff
+        print(f"checked {len(results)} run(s) across {len(cams)} cameras: {n_ok} passed, {n_diff} passed with differences, {n_bad} failed - report {out}")
+        return 1 if n_bad else 0
     cam = args.cam if args.cam is not None else model["meta"].get("cam")
     mm = _mask(args)
     add_good_states, add_good_runs = [], []
@@ -2610,6 +2889,98 @@ def main_check(argv):
             Path(f).parent.mkdir(parents=True, exist_ok=True)
     model = load(args.model)
     fps = model["meta"].get("fps", args.fps)
+    if model.get("multi_cam"):
+        cams = _parse_cams(args.cams) or list(model["cams"])
+        runs = expand_runs(args.runs, args.episodes)
+        mm = _mask(args)
+        out = Path(args.out)
+        results, ref_frames = [], {}
+        tm, tref = model["meta"].get("timing"), None
+        if tm:
+            from . import profile
+            from .core import check_floor, compare, fingerprints
+            try:
+                c0 = _cam_spec(runs[0], 0, cams[0])[1] if runs else cams[0]
+                fa_t = load_run(tm["ref"], fps=fps, cam=c0)
+                pp = Path(args.model).with_name(tm["profile"])
+                tref = (fa_t, fingerprints(fa_t), profile.load(pp) if pp.exists() else None)
+            except Exception as exc:
+                print(f"(timing check off: {exc})", flush=True)
+        for i, r in enumerate(runs, 1):
+            states_by_cam, frames_by_cam = {}, {}
+            try:
+                for ci, c in enumerate(cams):
+                    r_spec, r_cam = _cam_spec(r, ci, c)
+                    fb = load_run(r_spec, fps=fps, cam=r_cam)
+                    frames_by_cam[c] = fb
+                    states_by_cam[c] = run_state(fb, fps=fps, cam=r_cam, mask_model=mm, fine=args.small_parts,
+                                                 spec=r_spec, align_model=model["models"][c])
+                claims = check_multi(model, states_by_cam, small_parts=args.small_parts,
+                                     ignore_distractors=args.ignore_distractors)
+                info = ""
+                if tref and cams[0] in frames_by_cam:
+                    fa_t, A_fp, _ = tref
+                    B_fp = fingerprints(frames_by_cam[cams[0]])
+                    res = compare(A_fp, B_fp, fps=fps, fp="global", alike=tm.get("alike"), spatial=False)
+                    act = (res["trim_b"][1] - res["trim_b"][0]) / fps
+                    lo, hi = min(tm["active"]), max(tm["active"])
+                    slow_bar, fast_bar = tm.get("slow_bar", hi), tm.get("fast_bar", lo)
+                    info = f"active {act:.1f} s (good runs {lo:.1f}-{hi:.1f} s)"
+                    floor_items = check_floor(res, tm) if act > slow_bar else []
+                    if act > slow_bar:
+                        if act >= max(slow_bar * 1.35, hi * 1.75) or (act >= hi * 1.5 and floor_items):
+                            claims.append(dict(kind="TIMEOUT", cam=cams[0], box=None,
+                                               text=f"[{cams[0]}] active {act:.1f} s: stalled/timed out ({act / max(hi, 1e-6):.2f}x slowest good run {hi:.1f} s)",
+                                               evidence=f"good runs {lo:.1f}-{hi:.1f} s, bar {slow_bar:.1f} s"))
+                        else:
+                            claims.append(dict(kind="SLOWER", cam=cams[0], box=None,
+                                               text=f"[{cams[0]}] active {act:.1f} s: slower than every good run ({lo:.1f}-{hi:.1f} s)",
+                                               evidence=f"bar {slow_bar:.1f} s, learnt leave-one-out"))
+                    elif act < fast_bar:
+                        claims.append(dict(kind="FASTER", cam=cams[0], box=None,
+                                           text=f"[{cams[0]}] active {act:.1f} s: faster than every good run ({lo:.1f}-{hi:.1f} s)",
+                                           evidence=f"bar {fast_bar:.1f} s, learnt leave-one-out"))
+                    for mc in _check_milestones(model["models"][cams[0]], B_fp, res["trim_b"], fps=fps):
+                        mc["cam"] = cams[0]
+                        mc["text"] = f"[{cams[0]}] {mc['text']}"
+                        claims.append(mc)
+                for cl in claims:
+                    cl["type"] = "failure" if cl["kind"] in END_KINDS else "difference"
+                fails = [cl for cl in claims if cl["type"] == "failure"]
+                print(f"[{i}/{len(runs)}] {r}: " + (f"FAIL ({len(fails)})" if fails else "PASS")
+                      + (f", {len(claims) - len(fails)} difference(s)" if len(claims) > len(fails) else "")
+                      + (f" | {info}" if info else ""), flush=True)
+                for cl in sorted(claims, key=lambda x: x["type"] != "failure"):
+                    print(f"    {cl['kind']:10s} {cl['text']}  [{cl['evidence']}]")
+                hrefs = {}
+                for ci, c in enumerate(cams):
+                    try:
+                        sub_m = model["models"][c]
+                        ref_r = pick_ref(sub_m, states_by_cam[c])
+                        ref_spec, ref_cam = _cam_spec(ref_r, ci, c)
+                        rk = (c, ref_spec)
+                        if rk not in ref_frames:
+                            ref_frames[rk] = load_run(ref_spec, fps=fps, cam=ref_cam)
+                        c_end = [cl for cl in claims if cl.get("cam") == c and (cl["kind"] in END_KINDS or cl["kind"] == "ALREADY DONE")]
+                        vid = out.with_name(f"{out.stem}_{i:02d}_{_slug(r)}_{_slug(c)}.html")
+                        write_video_report(sub_m, ref_r, r, ref_frames[rk], frames_by_cam[c], c_end, vid, fps=fps,
+                                           ref_note=f"{c} view")
+                        hrefs[c] = vid.name
+                    except Exception as vexc:
+                        print(f"    (no video report for {c}: {vexc})", flush=True)
+                results.append(dict(name=r, claims=claims, end_imgs={c: states_by_cam[c]["end_img"] for c in cams}, hrefs=hrefs))
+            except Exception as exc:
+                results.append(dict(name=r, claims=[dict(kind="ERROR", type="error", text=str(exc), box=[0, 0, 0, 0], evidence="")], end_imgs={}))
+                print(f"[{i}/{len(runs)}] {r}: ERROR {exc}", flush=True)
+        write_multi_report(model, results, out)
+        failed = lambda x: any(c.get("type") in ("failure", "error") for c in x["claims"])
+        if args.json:
+            Path(args.json).write_text(json.dumps([dict(run=x["name"], failed=failed(x), claims=x["claims"]) for x in results], indent=1), encoding="utf-8")
+        n_bad = sum(1 for x in results if failed(x))
+        n_diff = sum(1 for x in results if x["claims"] and not failed(x))
+        n_ok = len(results) - n_bad - n_diff
+        print(f"checked {len(results)} run(s) across {len(cams)} cameras: {n_ok} passed, {n_diff} passed with differences, {n_bad} failed - report {out}")
+        return 1 if n_bad else 0
     cam = args.cam if args.cam is not None else model["meta"].get("cam")
     if args.objects and not model["meta"].get("objects"):
         print(f"note: --objects ignored because {args.model} was taught without --objects; "
