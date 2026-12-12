@@ -32,8 +32,8 @@ from .world.models import patch_tokens_reg_layers
 # Let the usual side-by-side video report (report.write_html) draw and grade check claims too.
 R.COLORS.update({"UNEXPECTED": "#dc2626", "INCOMPLETE": "#ea580c", "WRONG TARGET": "#c026d3", "WRONG STATE": "#0891b2",
                  "WRONG SPOT": "#7c3aed", "SPOT EMPTY": "#a16207", "WRONG LAYOUT": "#0e7490", "VANISHED": "#be123c",
-                 "ALREADY DONE": "#d97706", "CAMERA MOVED": "#9333ea"})
-R.FAILS.update({"UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT", "VANISHED", "CAMERA MOVED"})
+                 "ALREADY DONE": "#d97706", "CAMERA MOVED": "#9333ea", "TIMEOUT": "#b91c1c"})
+R.FAILS.update({"UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT", "VANISHED", "CAMERA MOVED", "TIMEOUT"})
 
 WIN = 2              # +-2 cells (about +-6 % of the frame) of position tolerance against good runs
 CHANGE_THR = 0.35    # start-vs-end distance (same run) that counts as "something changed here"
@@ -214,6 +214,57 @@ def _zoom_crops_feats(img_rgb: np.ndarray, valid_g: np.ndarray, zboxes: list[lis
         vcs.append(_grid(vg_full[y0:y1, x0:x1], G))
     Fs = patch_tokens_reg_layers(crops, layers=OBJ_LAYERS)
     return [_fuse(F) for F in Fs], vcs
+
+
+def _learn_arm_end(states: list[dict]) -> dict:
+    """Self-calibrating end-of-episode arm-retraction check (leave-one-out).
+    Activates only when all good demos consistently park/retract their arm into the same home zone
+    (LOO extra arm area <= 4% of frame); automatically disables itself on tasks with random end arm poses."""
+    if len(states) < 2 or any(s.get("arm_end") is None for s in states):
+        return {}
+    k3 = np.ones((3, 3), np.uint8)
+    aes = [cv2.resize(np.asarray(s["arm_end"], np.float32), (G, G), interpolation=cv2.INTER_AREA) >= 0.25 for s in states]
+    n = len(aes)
+    loo_extras = []
+    for r in range(n):
+        other = np.zeros((G, G), bool)
+        for k in range(n):
+            if k != r:
+                other |= aes[k]
+        other_dil = cv2.dilate(other.astype(np.uint8), k3) > 0
+        loo_extras.append(float((aes[r] & (~other_dil)).mean()))
+    loo_max = max(loo_extras)
+    if loo_max > 0.04:
+        return {}
+    union_all = np.zeros((G, G), bool)
+    for m in aes:
+        union_all |= m
+    union_dil = cv2.dilate(union_all.astype(np.uint8), k3) > 0
+    bar = max(0.020, loo_max * 2.0 + 0.012)
+    return dict(arm_end_union=union_dil, arm_end_bar=np.array(bar, dtype=np.float32))
+
+
+def _check_arm_end(model: dict, s: dict) -> list[dict]:
+    """Flag INCOMPLETE when the robot arm ends extended outside the learnt good-run home pose."""
+    if "arm_end_union" not in model or "arm_end_bar" not in model or s.get("arm_end") is None:
+        return []
+    ae_g = cv2.resize(np.asarray(s["arm_end"], np.float32), (G, G), interpolation=cv2.INTER_AREA) >= 0.25
+    extra = ae_g & (~model["arm_end_union"].astype(bool))
+    frac = float(extra.mean())
+    bar = float(model["arm_end_bar"])
+    if frac <= bar or not extra.any():
+        return []
+    comps = _components(extra, min_cells=8)
+    big = max(comps, key=lambda m: int(m.sum())) if comps else extra
+    box = _box(big)
+    return [dict(
+        kind="INCOMPLETE",
+        box=box,
+        score=round(frac / max(bar, 1e-6), 3),
+        since="end",
+        text=f"robot arm did not retract ({where(box)}): still extended over the workspace at the end, unlike all {model['meta']['n_runs']} good runs",
+        evidence=f"{frac * 100:.1f}% arm area outside good-run home pose (bar {bar * 100:.1f}%)",
+    )]
 
 
 def _learn_region_zoom(states: list[dict], changed: np.ndarray, zones: np.ndarray, workspace: np.ndarray) -> dict:
@@ -929,12 +980,13 @@ def teach(states, runs=(), task="", log=print):
                 "check still watches for unexpected leftovers and timing shifts; add --objects to track moved items)")
     self_bg = _learn_self_bg(states, zones, changed)
     zoom = _learn_region_zoom(states, changed, zones, workspace)
+    arm_end_cfg = _learn_arm_end(states)
     align_ref = (np.median(np.stack([s["start_img"] for s in states]), axis=0).astype(np.uint8)
                  if all(s.get("start_img") is not None for s in states) else states[0]["end_img"])
     return dict(meta=meta, E_bank=np.stack(E_bank).astype(np.float16), Ve_bank=np.stack(Ve_bank),
                 zones=np.stack(zones) if zones else np.zeros((0, G, G), bool), obj_desc=obj_desc.astype(np.float16),
                 obj_zone=obj_zone, task_obj_bank=task_obj_bank, left_thr=left_thr, left_thr_raw=left_thr_raw, workspace=workspace, S_small=np.stack([_pool(s["S"]) for s in states]).astype(np.float16),
-                preview=states[0]["end_img"], align_ref=align_ref, **fine, **depth, **spots, **look, **self_bg, **zoom)
+                preview=states[0]["end_img"], align_ref=align_ref, **fine, **depth, **spots, **look, **self_bg, **zoom, **arm_end_cfg)
 
 
 def _patch_mat(img_rgb):
@@ -1470,6 +1522,8 @@ def check(model, s, small_parts=False, ignore_distractors=False):
                 ))
     if not any(c["kind"] in ("INCOMPLETE", "UNEXPECTED", "WRONG STATE", "WRONG LAYOUT") for c in claims):
         claims += _check_region_zoom(model, s, claims, zones, ignore_distractors=ignore_distractors)
+    if not any(c["kind"] == "INCOMPLETE" for c in claims):
+        claims += _check_arm_end(model, s)
     for c in claims:
         for k in ("zone_idx", "fill", "lo", "hi"):
             c.pop(k, None)
@@ -1569,7 +1623,7 @@ def _touch(b1, b2, m=1 / 16):
 
 
 # A failure is a wrong end state; everything else (timing, a mid-run moment) is a difference from the good runs.
-END_KINDS = ("UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT", "VANISHED", "CAMERA MOVED",
+END_KINDS = ("UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT", "VANISHED", "CAMERA MOVED", "TIMEOUT",
              "NOT MOVED", "NOT PLACED", "DROPPED", "STILL HELD", "WRONG POSE", "EXTRA")      # the last six: --objects
 OBJECTS_HELP = ("also follow every object the robot moves with SAM 2.1 (NOT MOVED, NOT PLACED, WRONG TARGET, DROPPED, "
                 "STILL HELD, WRONG POSE, EXTRA); about 40 s per run on a cloud GPU, minutes on a laptop")
@@ -1879,8 +1933,12 @@ def main_check(argv):
                 # run a stretched part is a different order or the alignment, not slowness.
                 floor_items = check_floor(res, tm) if act > slow_bar else []
                 if act > slow_bar:
-                    claims.append(dict(kind="SLOWER", box=None, text=f"active {act:.1f} s: slower than every good run "
-                                       f"({lo:.1f}-{hi:.1f} s)", evidence=f"bar {slow_bar:.1f} s, learnt leave-one-out"))
+                    if act >= max(slow_bar * 1.35, hi * 1.75) or (act >= hi * 1.5 and floor_items):
+                        claims.append(dict(kind="TIMEOUT", box=None, text=f"active {act:.1f} s: stalled/timed out ({act / max(hi, 1e-6):.2f}x slowest good run {hi:.1f} s)",
+                                           evidence=f"good runs {lo:.1f}-{hi:.1f} s, bar {slow_bar:.1f} s"))
+                    else:
+                        claims.append(dict(kind="SLOWER", box=None, text=f"active {act:.1f} s: slower than every good run "
+                                           f"({lo:.1f}-{hi:.1f} s)", evidence=f"bar {slow_bar:.1f} s, learnt leave-one-out"))
                 elif act < fast_bar:
                     claims.append(dict(kind="FASTER", box=None, text=f"active {act:.1f} s: faster than every good run "
                                        f"({lo:.1f}-{hi:.1f} s)", evidence=f"bar {fast_bar:.1f} s, learnt leave-one-out"))

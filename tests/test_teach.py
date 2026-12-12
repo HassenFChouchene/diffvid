@@ -685,6 +685,48 @@ def test_start_as_end_zoom_auto_calibration(monkeypatch):
     assert int(tiny["zoom_min_cells"][0]) == 2
 
 
+def test_stuck_arm_end_guard(tmp_path):
+    """Stuck-arm guard flags an extended arm when good demos retract consistently, persists via save/load, and self-disables when demo end poses vary."""
+    # 1) Consistent home pose (top-left [0:8, 0:8]) -> extended arm in center triggers INCOMPLETE
+    home = np.zeros((64, 64), bool)
+    home[0:16, 0:16] = True
+    good_demos = []
+    for _ in range(3):
+        s = run([(APPLE, (12, 12))], [(APPLE, (20, 12))])
+        s["arm_end"] = home.copy()
+        good_demos.append(s)
+    m = T.teach(good_demos, log=None)
+    p = tmp_path / "arm.teach"
+    T.save(m, p)
+    m = T.load(p)
+    assert "arm_end_union" in m and "arm_end_bar" in m
+
+    # Retracted good run -> PASS
+    s_ok = run([(APPLE, (12, 12))], [(APPLE, (20, 12))])
+    s_ok["arm_end"] = home.copy()
+    assert T.check(m, s_ok) == []
+
+    # Stuck/extended arm across middle -> FAIL (INCOMPLETE)
+    s_stuck = run([(APPLE, (12, 12))], [(APPLE, (20, 12))])
+    stuck = home.copy()
+    stuck[16:48, 20:52] = True
+    s_stuck["arm_end"] = stuck
+    cl = T.check(m, s_stuck)
+    assert any(c["kind"] == "INCOMPLETE" and "retract" in c["text"] for c in cl)
+
+    # 2) Varying demo end poses (>4% LOO extra) -> guard self-disables (0 false alarms)
+    vary_demos = []
+    for r0, c0 in ((0, 0), (0, 32), (32, 32)):
+        s = run([(APPLE, (12, 12))], [(APPLE, (20, 12))])
+        ae = np.zeros((64, 64), bool)
+        ae[r0:r0 + 24, c0:c0 + 24] = True
+        s["arm_end"] = ae
+        vary_demos.append(s)
+    m_vary = T.teach(vary_demos, log=None)
+    assert "arm_end_union" not in m_vary
+
+
+
 
 
 
