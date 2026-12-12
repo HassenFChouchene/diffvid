@@ -726,6 +726,100 @@ def test_stuck_arm_end_guard(tmp_path):
     assert "arm_end_union" not in m_vary
 
 
+def test_milestones_learn_check_and_roundtrip(tmp_path):
+    """Mid-run milestones pass held-out good runs (even with shifted timing), catch a skipped mid-run step,
+    survive save/load round-trip, and self-disable on chaotic tasks."""
+    rng = np.random.default_rng(101)
+    stages = [unit(rng.normal(size=D)) for _ in range(5)]  # start, m1, m2, m3, end
+
+    def mk_seq(seq_stages, frames_per=8, noise=0.04):
+        chunks = []
+        for st in seq_stages:
+            for _ in range(frames_per):
+                v = unit(st + noise * rng.normal(size=D))
+                chunks.append(v)
+        return dict(global_=np.stack(chunks, axis=0).astype(np.float32))
+
+    def as_fp(seq_stages, frames_per=8, noise=0.04):
+        return {"global": mk_seq(seq_stages, frames_per, noise)["global_"]}
+
+    A_fp = as_fp(stages, frames_per=8)
+    L = len(A_fp["global"])
+    good_items = []
+    for _ in range(3):
+        Gf = as_fp(stages, frames_per=8)
+        path = [(t, t) for t in range(L)]
+        good_items.append((Gf, dict(trim_a=(0, L), trim_b=(0, L), path=path)))
+
+    ms = T._learn_milestones(A_fp, good_items, fps=10)
+    assert "milestone_vecs" in ms and len(ms["milestone_bar"]) >= 2
+
+    # Round-trip through save/load
+    demos = [run([(APPLE, (12, 12))], [(APPLE, (20, 12))]) for _ in range(3)]
+    m = T.teach(demos, log=None)
+    m.update(ms)
+    p = tmp_path / "ms.teach"
+    T.save(m, p)
+    m = T.load(p)
+    assert "milestone_vecs" in m
+
+    # 1) Held-out good run with shifted timing (slower m1, faster m3) -> 0 MISSED STEP
+    B_ok = as_fp(stages, frames_per=10)
+    assert T._check_milestones(m, B_ok, (0, len(B_ok["global"])), fps=10) == []
+
+    # 2) Skipped middle stage (stages[2] omitted) -> MISSED STEP
+    B_skip = as_fp([stages[0], stages[1], stages[3], stages[4]], frames_per=8)
+    cl = T._check_milestones(m, B_skip, (0, len(B_skip["global"])), fps=10)
+    assert any(c["kind"] == "MISSED STEP" for c in cl), f"expected MISSED STEP, got {cl}"
+
+    # 3) Chaotic task (unrelated mid-run states per good run) -> milestones self-disable
+    chaotic_items = []
+    for _ in range(3):
+        rand_stages = [unit(rng.normal(size=D)) for _ in range(5)]
+        Gf = as_fp(rand_stages, frames_per=8)
+        chaotic_items.append((Gf, dict(trim_a=(0, L), trim_b=(0, L), path=[(t, t) for t in range(L)])))
+    assert T._learn_milestones(A_fp, chaotic_items, fps=10) == {}
+
+
+def test_contrastive_bad_teaching_and_roundtrip(tmp_path):
+    """Contrastive teaching (--bad) learns a LOO-verified detector from subtle failure examples,
+    survives save/load round-trip, has 0 false alarms on good runs, and catches held-out failures."""
+    rng = np.random.default_rng(202)
+    BAD_OBJ = unit(0.75 * APPLE + 0.66 * unit(rng.normal(size=D)))
+
+    def mk_good(jitter=0.03):
+        s = run([(APPLE, (12, 12))], [(APPLE, (20, 12))])
+        s["E"] = s["E"] + jitter * rng.normal(size=s["E"].shape).astype(np.float32)
+        s["E"] /= np.maximum(np.linalg.norm(s["E"], axis=-1, keepdims=True), 1e-8)
+        return s
+
+    def mk_bad(jitter=0.03):
+        s = run([(APPLE, (12, 12))], [(BAD_OBJ, (20, 12))])
+        s["E"] = s["E"] + jitter * rng.normal(size=s["E"].shape).astype(np.float32)
+        s["E"] /= np.maximum(np.linalg.norm(s["E"], axis=-1, keepdims=True), 1e-8)
+        return s
+
+    demos = [mk_good() for _ in range(4)]
+    bads = [mk_bad()]
+    m = T.teach(demos, bad_states=bads, log=None)
+    assert "contra_boxes" in m and len(m["contra_boxes"]) >= 1
+
+    # Round-trip save/load
+    p = tmp_path / "contra.teach"
+    T.save(m, p)
+    m = T.load(p)
+    assert "contra_boxes" in m
+
+    # Held-out good run -> PASS (0 KNOWN FAILURE)
+    cl_ok = T.check(m, mk_good())
+    assert not any(c["kind"] == "KNOWN FAILURE" for c in cl_ok), f"false alarm on good run: {cl_ok}"
+
+    # Held-out subtle bad run -> FAIL (caught by KNOWN FAILURE or visual claim)
+    cl_bad = T.check(m, mk_bad())
+    assert any(c["kind"] in ("KNOWN FAILURE", "WRONG STATE", "WRONG LAYOUT", "UNEXPECTED") for c in cl_bad), f"missed bad run: {cl_bad}"
+
+
+
 
 
 

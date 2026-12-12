@@ -32,8 +32,10 @@ from .world.models import patch_tokens_reg_layers
 # Let the usual side-by-side video report (report.write_html) draw and grade check claims too.
 R.COLORS.update({"UNEXPECTED": "#dc2626", "INCOMPLETE": "#ea580c", "WRONG TARGET": "#c026d3", "WRONG STATE": "#0891b2",
                  "WRONG SPOT": "#7c3aed", "SPOT EMPTY": "#a16207", "WRONG LAYOUT": "#0e7490", "VANISHED": "#be123c",
-                 "ALREADY DONE": "#d97706", "CAMERA MOVED": "#9333ea", "TIMEOUT": "#b91c1c"})
-R.FAILS.update({"UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT", "VANISHED", "CAMERA MOVED", "TIMEOUT"})
+                 "ALREADY DONE": "#d97706", "CAMERA MOVED": "#9333ea", "TIMEOUT": "#b91c1c",
+                 "MISSED STEP": "#c2410c", "KNOWN FAILURE": "#be123c"})
+R.FAILS.update({"UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT",
+                "VANISHED", "CAMERA MOVED", "TIMEOUT", "MISSED STEP", "KNOWN FAILURE"})
 
 WIN = 2              # +-2 cells (about +-6 % of the frame) of position tolerance against good runs
 CHANGE_THR = 0.35    # start-vs-end distance (same run) that counts as "something changed here"
@@ -364,6 +366,218 @@ def _learn_region_zoom(states: list[dict], changed: np.ndarray, zones: np.ndarra
         zoom_thr=np.stack(kept_thr, axis=0),             # (K, G, G)
         zoom_min_cells=np.array(kept_mc, np.int32),      # (K,) self-calibrated per crop
     )
+
+
+def _learn_contrastive(states: list[dict], bad_states: list[dict], workspace: np.ndarray, zones: list) -> dict:
+    """Learn up to 3 LOO-verified contrastive detectors from known failure runs (`--bad`).
+
+    For each bad run, locates the spatial spot where it departs most from all good runs, extracts
+    zoomed 32x32 DINOv2-reg features (when RGB plates are available), and fits a 1D good-vs-bad
+    linear direction `w` strictly verified by leave-one-out on the good runs (0 LOO false alarms).
+    """
+    if not bad_states or len(states) < 2:
+        return {}
+    n = len(states)
+    E_bank, Ve_bank = [s["E"] for s in states], [s["valid_e"] for s in states]
+    loo_maps = []
+    for r in range(n):
+        others = [k for k in range(n) if k != r]
+        d = 1.0 - window_max_sim(E_bank[r], [E_bank[k] for k in others], [Ve_bank[k] for k in others])
+        loo_maps.append(np.where(Ve_bank[r], d, 0.0))
+    loo_max_map = np.stack(loo_maps).max(0)
+
+    use_zoom = (all(s.get("end_img") is not None for s in states)
+                and all(s.get("end_img") is not None for s in bad_states)
+                and float(np.std(states[0]["end_img"])) >= 5.0)
+
+    # Propose a focused crop box per bad run centered on its peak contrastive excess
+    cand_boxes = []
+    for bi, bs in enumerate(bad_states):
+        bd = 1.0 - window_max_sim(bs["E"], E_bank, Ve_bank)
+        valid_ws = bs["valid_e"].astype(bool) & workspace.astype(bool)
+        excess = np.where(valid_ws, bd - loo_max_map, 0.0)
+        if float(excess.max()) > 0.02:
+            py, px = np.unravel_index(int(np.argmax(excess)), excess.shape)
+            # Tight box around peak (~30% of frame)
+            half = max(4, G // 6)
+            y0, y1 = max(0, py - half), min(G, py + half + 1)
+            x0, x1 = max(0, px - half), min(G, px + half + 1)
+            cbox = [round(x0 / G, 4), round(y0 / G, 4), round(x1 / G, 4), round(y1 / G, 4)]
+        elif len(zones):
+            cbox = _box(np.any(zones, axis=0))
+        elif workspace.any():
+            cbox = _box(workspace)
+        else:
+            cbox = [0.0, 0.0, 1.0, 1.0]
+        # Deduplicate overlapping boxes (IoU > 0.5) by grouping their bad indices
+        merged = False
+        for entry in cand_boxes:
+            eb = entry[0]
+            ix0, iy0 = max(eb[0], cbox[0]), max(eb[1], cbox[1])
+            ix1, iy1 = min(eb[2], cbox[2]), min(eb[3], cbox[3])
+            inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+            ua = (eb[2] - eb[0]) * (eb[3] - eb[1]) + (cbox[2] - cbox[0]) * (cbox[3] - cbox[1]) - inter
+            if ua > 0 and inter / ua > 0.5:
+                entry[1].append(bi)
+                merged = True
+                break
+        if not merged:
+            cand_boxes.append((cbox, [bi]))
+    cand_boxes = cand_boxes[:3]
+
+    kept_boxes, kept_w, kept_mask, kept_thr, kept_gmin, kept_bsc, kept_zoom = [], [], [], [], [], [], []
+    for cbox, bad_idxs in cand_boxes:
+        if use_zoom:
+            GF, GV = [], []
+            for s in states:
+                fs, vs = _zoom_crops_feats(s["end_img"], s["valid_e"], [cbox])
+                GF.append(fs[0])
+                GV.append(vs[0])
+            BF, BV = [], []
+            for bi in bad_idxs:
+                fs, vs = _zoom_crops_feats(bad_states[bi]["end_img"], bad_states[bi]["valid_e"], [cbox])
+                BF.append(fs[0])
+                BV.append(vs[0])
+            GF, GV = np.stack(GF), np.stack(GV)
+            BF, BV = np.stack(BF), np.stack(BV)
+            gh, gw = G, G
+        else:
+            x0, y0 = int(cbox[0] * G), int(cbox[1] * G)
+            x1, y1 = max(x0 + 2, int(np.ceil(cbox[2] * G))), max(y0 + 2, int(np.ceil(cbox[3] * G)))
+            GF = np.stack([s["E"][y0:y1, x0:x1] for s in states])
+            GV = np.stack([s["valid_e"][y0:y1, x0:x1] for s in states])
+            BF = np.stack([bad_states[bi]["E"][y0:y1, x0:x1] for bi in bad_idxs])
+            BV = np.stack([bad_states[bi]["valid_e"][y0:y1, x0:x1] for bi in bad_idxs])
+            gh, gw = y1 - y0, x1 - x0
+
+        # Identify discriminative cells inside the crop where bad departs most from good mean
+        v_common = (GV.mean(0) >= 0.5) & (BV.mean(0) >= 0.5)
+        if int(v_common.sum()) < 4:
+            continue
+        g_mean = GF.mean(0).astype(np.float32)
+        g_mean /= np.maximum(np.linalg.norm(g_mean, axis=-1, keepdims=True), 1e-8)
+        g_var = (1.0 - (GF * g_mean[None]).sum(-1)).max(0)
+        b_diff = (1.0 - (BF * g_mean[None]).sum(-1)).mean(0)
+        score_map = np.where(v_common, b_diff - g_var, -1e9)
+        flat_vals = score_map[v_common]
+        k_top = max(4, min(int(0.20 * len(flat_vals)), 64))
+        thr_cell = float(np.partition(flat_vals, -k_top)[-k_top])
+        fmask = v_common & (score_map >= thr_cell)
+        if int(fmask.sum()) < 4:
+            continue
+
+        def _pool_mask(F_arr, V_arr):
+            out_u = []
+            for i in range(len(F_arr)):
+                m = fmask & V_arr[i]
+                v = F_arr[i][m].mean(0) if m.any() else F_arr[i][fmask].mean(0)
+                v = v.astype(np.float32)
+                v /= max(float(np.linalg.norm(v)), 1e-8)
+                out_u.append(v)
+            return np.stack(out_u, axis=0)
+
+        u_g = _pool_mask(GF, GV)                                    # (N, D)
+        u_b = _pool_mask(BF, BV)                                    # (K_b, D)
+        u_b_mean = u_b.mean(0)
+        u_b_mean /= max(float(np.linalg.norm(u_b_mean)), 1e-8)
+
+        # Strict Leave-One-Out verification on good runs
+        s_good_loo = []
+        for r in range(n):
+            ug_other = np.delete(u_g, r, axis=0).mean(0)
+            ug_other /= max(float(np.linalg.norm(ug_other)), 1e-8)
+            w_r = ug_other - u_b_mean
+            wn = float(np.linalg.norm(w_r))
+            if wn < 1e-6:
+                s_good_loo.append(-1.0)
+                continue
+            w_r /= wn
+            s_good_loo.append(float(np.dot(u_g[r], w_r)))
+
+        ug_all = u_g.mean(0)
+        ug_all /= max(float(np.linalg.norm(ug_all)), 1e-8)
+        w_full = ug_all - u_b_mean
+        wn = float(np.linalg.norm(w_full))
+        if wn < 1e-6:
+            continue
+        w_full /= wn
+        s_bad_max = float((u_b @ w_full).max())
+        s_good_min = float(min(s_good_loo))
+
+        if s_good_min <= s_bad_max + 0.08 or s_bad_max >= -0.05:    # not cleanly separable LOO -> skip
+            continue
+        gap = s_good_min - s_bad_max
+        # Require test runs to sit genuinely on the BAD side of the good/bad midpoint (0.0)
+        thr = min(-0.02, s_good_min - 0.60 * gap)
+
+        # Store mask in a fixed (G, G) array for clean stacking
+        mask_g = np.zeros((G, G), dtype=bool)
+        if use_zoom:
+            mask_g = fmask
+        else:
+            x0, y0 = int(cbox[0] * G), int(cbox[1] * G)
+            mask_g[y0:y0 + gh, x0:x0 + gw] = fmask
+        kept_boxes.append(cbox)
+        kept_w.append(w_full.astype(np.float32))
+        kept_mask.append(mask_g)
+        kept_thr.append(float(thr))
+        kept_gmin.append(s_good_min)
+        kept_bsc.append(s_bad_max)
+        kept_zoom.append(bool(use_zoom))
+
+    if not kept_boxes:
+        return {}
+    return dict(
+        contra_boxes=np.array(kept_boxes, dtype=np.float32),
+        contra_w=np.stack(kept_w, axis=0).astype(np.float32),
+        contra_mask=np.stack(kept_mask, axis=0),
+        contra_thr=np.array(kept_thr, dtype=np.float32),
+        contra_good_min=np.array(kept_gmin, dtype=np.float32),
+        contra_bad_sc=np.array(kept_bsc, dtype=np.float32),
+        contra_zoomed=np.array(kept_zoom, dtype=bool),
+    )
+
+
+def _check_contrastive(model: dict, s: dict, claims: list[dict]) -> list[dict]:
+    """Run contrastive good-vs-bad detectors learned from `--bad` failure examples."""
+    if "contra_boxes" not in model or len(model["contra_boxes"]) == 0:
+        return []
+    boxes = model["contra_boxes"].astype(np.float32)
+    ws = model["contra_w"].astype(np.float32)
+    masks = model["contra_mask"].astype(bool)
+    thrs = model["contra_thr"].astype(np.float32)
+    gmins = model["contra_good_min"].astype(np.float32)
+    bscs = model["contra_bad_sc"].astype(np.float32)
+    zoomed = model["contra_zoomed"].astype(bool)
+    out = []
+    for i in range(len(boxes)):
+        cbox = [float(x) for x in boxes[i]]
+        # Don't duplicate if an existing visual failure already flagged this exact spot
+        if any(c.get("box") and _touch(c["box"], cbox, m=0.02) and c["kind"] in ("UNEXPECTED", "INCOMPLETE", "WRONG STATE", "WRONG TARGET") for c in claims):
+            continue
+        if zoomed[i] and s.get("end_img") is not None:
+            fs, vs = _zoom_crops_feats(s["end_img"], s["valid_e"], [cbox])
+            F_c, V_c = fs[0], vs[0]
+            fmask = masks[i]
+        else:
+            F_c, V_c = s["E"], s["valid_e"].astype(bool)
+            fmask = masks[i]
+        m = fmask & V_c
+        if int(m.sum()) < 2:
+            continue
+        u = F_c[m].mean(0).astype(np.float32)
+        u /= max(float(np.linalg.norm(u)), 1e-8)
+        sc = float(np.dot(u, ws[i]))
+        if sc < float(thrs[i]):
+            out.append(dict(
+                kind="KNOWN FAILURE",
+                box=cbox,
+                score=round(float(thrs[i]) - sc, 3),
+                since="end",
+                text=f"matches a taught failure pattern ({where(cbox)}) at the end",
+                evidence=f"good-vs-bad score {sc:.3f} < bar {float(thrs[i]):.3f} (good runs >= {float(gmins[i]):.3f}, taught fail {float(bscs[i]):.3f})",
+            ))
+    return out
 
 
 def _check_region_zoom(model: dict, s: dict, claims: list[dict], zones: np.ndarray, ignore_distractors: bool = False) -> list[dict]:
@@ -753,8 +967,8 @@ def _margin(v, z, descs, zone_of):
     return float(sims[k] - own), int(zone_of[k])
 
 
-def teach(states, runs=(), task="", log=print):
-    """Good-run states -> a taught model (dict of arrays + meta)."""
+def teach(states, runs=(), task="", log=print, bad_states=None):
+    """Good-run states (+ optional known failure `bad_states`) -> a taught model (dict of arrays + meta)."""
     n = len(states)
     if n < 2:
         raise ValueError("teach needs at least 2 good runs (3-5 recommended)")
@@ -981,12 +1195,17 @@ def teach(states, runs=(), task="", log=print):
     self_bg = _learn_self_bg(states, zones, changed)
     zoom = _learn_region_zoom(states, changed, zones, workspace)
     arm_end_cfg = _learn_arm_end(states)
+    contra = _learn_contrastive(states, bad_states or [], workspace, zones)
+    if contra:
+        meta["n_contrastive"] = int(len(contra["contra_thr"]))
+        if log:
+            log(f"contrastive teaching: learned {len(contra['contra_thr'])} failure detector(s) from {len(bad_states)} bad run(s) (0 LOO false alarms)")
     align_ref = (np.median(np.stack([s["start_img"] for s in states]), axis=0).astype(np.uint8)
                  if all(s.get("start_img") is not None for s in states) else states[0]["end_img"])
     return dict(meta=meta, E_bank=np.stack(E_bank).astype(np.float16), Ve_bank=np.stack(Ve_bank),
                 zones=np.stack(zones) if zones else np.zeros((0, G, G), bool), obj_desc=obj_desc.astype(np.float16),
                 obj_zone=obj_zone, task_obj_bank=task_obj_bank, left_thr=left_thr, left_thr_raw=left_thr_raw, workspace=workspace, S_small=np.stack([_pool(s["S"]) for s in states]).astype(np.float16),
-                preview=states[0]["end_img"], align_ref=align_ref, **fine, **depth, **spots, **look, **self_bg, **zoom, **arm_end_cfg)
+                preview=states[0]["end_img"], align_ref=align_ref, **fine, **depth, **spots, **look, **self_bg, **zoom, **arm_end_cfg, **contra)
 
 
 def _patch_mat(img_rgb):
@@ -1524,6 +1743,7 @@ def check(model, s, small_parts=False, ignore_distractors=False):
         claims += _check_region_zoom(model, s, claims, zones, ignore_distractors=ignore_distractors)
     if not any(c["kind"] == "INCOMPLETE" for c in claims):
         claims += _check_arm_end(model, s)
+    claims += _check_contrastive(model, s, claims)
     for c in claims:
         for k in ("zone_idx", "fill", "lo", "hi"):
             c.pop(k, None)
@@ -1547,7 +1767,8 @@ def draw(img, items, zones=(), workspace=None):
         ty = max(th + 2, min(int(b[1] * h) + 14, h - 4))
         cv2.putText(out, lbl, (tx, ty), 0, 0.45, (200, 160, 40), 1)
     col = {"UNEXPECTED": (40, 40, 230), "INCOMPLETE": (0, 165, 255), "WRONG TARGET": (200, 40, 200), "WRONG STATE": (178, 145, 8),
-           "WRONG SPOT": (237, 58, 124), "SPOT EMPTY": (7, 98, 161), "WRONG LAYOUT": (144, 116, 14), "VANISHED": (60, 18, 190)}
+           "WRONG SPOT": (237, 58, 124), "SPOT EMPTY": (7, 98, 161), "WRONG LAYOUT": (144, 116, 14), "VANISHED": (60, 18, 190),
+           "MISSED STEP": (12, 65, 194), "KNOWN FAILURE": (60, 18, 190)}
     for i, it in enumerate(items, 1):
         b = it.get("box")
         if not b or it.get("kind") == "WRONG LAYOUT":               # timing items & whole-region layout claims: no box
@@ -1577,13 +1798,121 @@ def settled_at(frames, box, tail=5, floor=8.0):
     return int(away[-1] + 1) if len(away) else 0
 
 
-def teach_timing(runs, fps, cam, prof_path):
+def _global_fp(fp):
+    """Extract `(T, D)` global DINOv2 fingerprint from either `(global, patch)` tuple or dict."""
+    g = fp["global"] if isinstance(fp, dict) else fp[0]
+    return np.asarray(g, dtype=np.float32)
+
+
+def _learn_milestones(A_fp, good_items, fps=10):
+    """Discover 1-3 stable mid-run milestones (~25%, 50%, 75% active progress) across DTW-aligned good runs
+    and calibrate per-milestone leave-one-out distance bars (0 extra model passes; self-disables on chaotic stages)."""
+    if len(good_items) < 3:
+        return {}
+    sa, ea = good_items[0][1]["trim_a"]
+    L = ea - sa
+    if L < 12:
+        return {}
+    ga = _global_fp(A_fp)[sa:ea]
+    ga /= np.maximum(np.linalg.norm(ga, axis=-1, keepdims=True), 1e-8)
+    all_g = [ga]
+    paths = [None]
+    for Gf, r in good_items:
+        sb, eb = r["trim_b"]
+        gb = _global_fp(Gf)[sb:eb]
+        if len(gb) < 4:
+            return {}
+        gb /= np.maximum(np.linalg.norm(gb, axis=-1, keepdims=True), 1e-8)
+        all_g.append(gb)
+        paths.append(r["path"])
+    n = len(all_g)
+    # Frame-to-frame embedding velocity in reference run: snap each anchor to local motion minimum (stable sub-state)
+    vel = np.ones(L, np.float32)
+    if L > 2:
+        vel[1:] = 1.0 - (ga[1:] * ga[:-1]).sum(-1)
+        vel[0] = vel[1]
+    vecs_list, bars_list, loos_list, fracs_list, tas_list = [], [], [], [], []
+    for frac in (0.25, 0.50, 0.75):
+        lo = max(1, int((frac - 0.08) * L))
+        hi = min(L - 2, int((frac + 0.08) * L))
+        if hi < lo:
+            continue
+        t_a = int(lo + np.argmin(vel[lo:hi + 1]))
+        m_vecs = []
+        for r_idx in range(n):
+            gr = all_g[r_idx]
+            if r_idx == 0:
+                t_r = t_a
+            else:
+                p = paths[r_idx]
+                best_pair = min(p, key=lambda ij: abs(ij[0] - t_a))
+                t_r = int(np.clip(best_pair[1], 0, len(gr) - 1))
+            w0, w1 = max(0, t_r - 1), min(len(gr), t_r + 2)
+            v = gr[w0:w1].mean(0)
+            v /= max(float(np.linalg.norm(v)), 1e-8)
+            m_vecs.append(v)
+        V = np.stack(m_vecs, axis=0)                                # (N, D)
+        # Leave-one-out best-in-episode distance: zero timing-jitter false alarms
+        d_loo = []
+        for r_idx in range(n):
+            others = np.delete(V, r_idx, axis=0)                    # (N-1, D)
+            d_loo.append(float(1.0 - (all_g[r_idx] @ others.T).max()))
+        loo_max = max(d_loo)
+        if loo_max > 0.25:                                          # stage too varied across good runs: skip
+            continue
+        bar = max(0.18, loo_max * 1.45 + 0.05)
+        vecs_list.append(V.astype(np.float16))
+        bars_list.append(bar)
+        loos_list.append(loo_max)
+        fracs_list.append(float(t_a) / float(L))
+        tas_list.append(float(sa + t_a) / float(fps))
+    if not vecs_list:
+        return {}
+    return dict(
+        milestone_vecs=np.stack(vecs_list, axis=0),                 # (M, N, D) float16
+        milestone_bar=np.array(bars_list, dtype=np.float32),        # (M,)
+        milestone_loo=np.array(loos_list, dtype=np.float32),        # (M,)
+        milestone_frac=np.array(fracs_list, dtype=np.float32),      # (M,)
+        milestone_ta=np.array(tas_list, dtype=np.float32),          # (M,)
+    )
+
+
+def _check_milestones(model, B_fp, trim_b, fps=10):
+    """Verify that every learned mid-run milestone was reached somewhere during the run's active segment."""
+    if "milestone_vecs" not in model or len(model["milestone_vecs"]) == 0:
+        return []
+    sb, eb = trim_b
+    bg = _global_fp(B_fp)[sb:eb]
+    if len(bg) == 0:
+        return []
+    bg = bg / np.maximum(np.linalg.norm(bg, axis=-1, keepdims=True), 1e-8)
+    vecs = model["milestone_vecs"].astype(np.float32)
+    bars = model["milestone_bar"].astype(np.float32)
+    loos = model["milestone_loo"].astype(np.float32)
+    fracs = model["milestone_frac"].astype(np.float32)
+    tas = model["milestone_ta"].astype(np.float32)
+    out = []
+    for m in range(len(vecs)):
+        d_best = float(1.0 - (bg @ vecs[m].T).max())
+        if d_best > float(bars[m]):
+            out.append(dict(
+                kind="MISSED STEP",
+                box=None,
+                score=round(d_best / max(float(bars[m]), 1e-6), 3),
+                text=f"mid-run milestone {m + 1} (~{float(fracs[m]):.0%} through task, ref {float(tas[m]):.1f} s) was never reached",
+                evidence=f"closest frame dist {d_best:.3f} > bar {float(bars[m]):.3f} (good runs <= {float(loos[m]):.3f}, learnt leave-one-out)",
+            ))
+    return out
+
+
+def teach_timing(runs, fps, cam, prof_path, out_milestones=None):
     """How long every part of the task normally takes (calibrate) and what normally varies mid-run (profile), learnt
     from the good runs against the first one (leave-one-out bars), plus each good run's active time in seconds."""
     from . import profile
     from .core import calibrate, compare, fingerprints
     A = fingerprints(load_run(runs[0], fps=fps, cam=cam))
     active = []
+    good_items = []
 
     def goods():
         for g in runs[1:]:
@@ -1592,12 +1921,15 @@ def teach_timing(runs, fps, cam, prof_path):
             if not active:
                 active.append((r["trim_a"][1] - r["trim_a"][0]) / fps)       # the reference run itself
             active.append((r["trim_b"][1] - r["trim_b"][0]) / fps)
+            good_items.append((Gf, r))
             yield Gf
 
     quiet = lambda *_a, **_k: None
     prof, light = profile.build(A, goods(), fps=fps, log=quiet)
     floor = calibrate(A, light, fps=fps, fp="global", log=quiet)
     profile.save(prof, prof_path)
+    if out_milestones is not None:
+        out_milestones.update(_learn_milestones(A, good_items, fps=fps))
     # Whole-run time bars, leave-one-out: how far a good run can fall outside the others' range.
     act = np.array(active, float)
     over = max(0.0, max(act[r] - np.delete(act, r).max() for r in range(len(act))))
@@ -1624,6 +1956,7 @@ def _touch(b1, b2, m=1 / 16):
 
 # A failure is a wrong end state; everything else (timing, a mid-run moment) is a difference from the good runs.
 END_KINDS = ("UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT", "VANISHED", "CAMERA MOVED", "TIMEOUT",
+             "MISSED STEP", "KNOWN FAILURE",
              "NOT MOVED", "NOT PLACED", "DROPPED", "STILL HELD", "WRONG POSE", "EXTRA")      # the last six: --objects
 OBJECTS_HELP = ("also follow every object the robot moves with SAM 2.1 (NOT MOVED, NOT PLACED, WRONG TARGET, DROPPED, "
                 "STILL HELD, WRONG POSE, EXTRA); about 40 s per run on a cloud GPU, minutes on a laptop")
@@ -1817,6 +2150,8 @@ def _mask(args):
 def main_teach(argv):
     ap = _args("diffvid teach", lambda ap: (
         ap.add_argument("good", nargs="+", help="good runs: videos, a folder of videos, or a LeRobot dataset"),
+        ap.add_argument("--bad", nargs="+", default=None,
+                        help="optional known failure runs for contrastive teaching (sharpens detection on subtle faults with 0 LOO false alarms)"),
         ap.add_argument("--out", required=True, help="taught model file, e.g. my_task.teach"),
         ap.add_argument("--objects", action="store_true", help=OBJECTS_HELP),
         ap.add_argument("--tracker", choices=("sam2", "sam3"), default="sam2",
@@ -1837,7 +2172,13 @@ def main_teach(argv):
             logs.append(objlog.run_log(fr, states[-1], states[-1]["arm_end"], args.fps, tracker=args.tracker))
         else:
             states.append(run_state(r, fps=args.fps, cam=args.cam, mask_model=mm, fine=True))
-    model = teach(states, runs=runs, task=task_text(runs[0]))
+    bad_states = []
+    if args.bad:
+        bad_runs = expand_runs(args.bad)
+        for i, r in enumerate(bad_runs, 1):
+            print(f"[bad {i}/{len(bad_runs)}] {r}", flush=True)
+            bad_states.append(run_state(r, fps=args.fps, cam=args.cam, mask_model=mm, fine=True))
+    model = teach(states, runs=runs, task=task_text(runs[0]), bad_states=bad_states)
     saved_cam = args.cam
     if saved_cam is None and "#" in runs[0]:
         from .hub import last_resolved_cam
@@ -1856,9 +2197,14 @@ def main_teach(argv):
     if len(runs) >= 4:                                              # timing needs a reference + 3 good runs
         print("learning the normal speed of every part of the task ...", flush=True)
         try:
-            tm = teach_timing(runs, args.fps, args.cam, str(Path(args.out).with_suffix(".profile.npz")))
+            ms = {}
+            tm = teach_timing(runs, args.fps, args.cam, str(Path(args.out).with_suffix(".profile.npz")), out_milestones=ms)
             model["meta"]["timing"] = tm
-            print(f"normal active time {min(tm['active']):.1f}-{max(tm['active']):.1f} s (reference {runs[0]})")
+            if ms:
+                model.update(ms)
+                model["meta"]["n_milestones"] = int(len(ms["milestone_bar"]))
+            ms_note = f", {len(ms['milestone_bar'])} mid-run milestone(s)" if ms else ""
+            print(f"normal active time {min(tm['active']):.1f}-{max(tm['active']):.1f} s{ms_note} (reference {runs[0]})")
         except Exception as exc:
             print(f"(timing not learnt: {exc})")
     else:
@@ -1942,6 +2288,7 @@ def main_check(argv):
                 elif act < fast_bar:
                     claims.append(dict(kind="FASTER", box=None, text=f"active {act:.1f} s: faster than every good run "
                                        f"({lo:.1f}-{hi:.1f} s)", evidence=f"bar {fast_bar:.1f} s, learnt leave-one-out"))
+                claims += _check_milestones(model, B_fp, res["trim_b"], fps=fps)
                 # Before B first looks like the reference as well as good runs do, its frames do not line up yet.
                 ok = np.flatnonzero(np.array(res["cost"]) < tm.get("alike", np.inf))
                 b_start = res["path"][ok[0]][1] if len(ok) else 0
