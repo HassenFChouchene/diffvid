@@ -894,6 +894,52 @@ def test_multi_camera_teach_check_and_roundtrip(tmp_path):
     assert "cam1" in txt and "cam2" in txt and "FAIL" in txt
 
 
+def test_wrist_moving_camera_teach_check_and_mixed_multicam(tmp_path):
+    """Moving/wrist-camera mode verifies DTW-aligned key-moment checkpoints + whole-frame end view + duration timeout
+    (never drawing bogus pixel boxes on rotated wrist frames), survives save/load, and fuses with fixed cameras."""
+    rng = np.random.default_rng(404)
+    stages = [unit(rng.normal(size=D)) for _ in range(5)]
+    wrong_end = unit(rng.normal(size=D))
+
+    def mk_wrist(seq_stages, frames_per=6, noise=0.04):
+        g_list = [unit(st + noise * rng.normal(size=D)) for st in seq_stages for _ in range(frames_per)]
+        img = np.full((64, 64, 3), 160, np.uint8)
+        return dict(G_seq=np.stack(g_list).astype(np.float32), start_img=img, end_img=img,
+                    n=len(g_list), moving_cam=True)
+
+    # 1) Standalone wrist model + save/load round-trip
+    w_demos = [mk_wrist(stages) for _ in range(4)]
+    wm = T.teach_wrist(w_demos, runs=["w0", "w1", "w2", "w3"], log=None)
+    p = tmp_path / "wrist.teach"
+    T.save(wm, p)
+    wm = T.load(p)
+    assert wm["meta"]["moving_cam"] is True
+    assert not any(c["kind"] in T.END_KINDS for c in T.check_wrist(wm, mk_wrist(stages, frames_per=7)))  # mild timing shift -> PASS
+
+    # Skipped mid-run contact checkpoint -> MISSED STEP (box=None)
+    cl_skip = T.check_wrist(wm, mk_wrist([stages[0], stages[1], stages[3], stages[4]]))
+    assert any(c["kind"] == "MISSED STEP" and c["box"] is None for c in cl_skip), f"expected MISSED STEP, got {cl_skip}"
+
+    # Wrong whole-frame final view -> WRONG STATE (box=None, no fake corner boxes)
+    cl_end = T.check_wrist(wm, mk_wrist([stages[0], stages[1], stages[2], stages[3], wrong_end]))
+    assert any(c["kind"] == "WRONG STATE" and c["box"] is None for c in cl_end), f"expected WRONG STATE, got {cl_end}"
+
+    # 2) Mixed fixed + wrist multi-camera fusion
+    f_demos = [run([(APPLE, (12, 12))], [(APPLE, (20, 12))]) for _ in range(4)]
+    bundle = T.teach_multi({"top": f_demos, "right_wrist": w_demos}, runs=["e0", "e1", "e2", "e3"], log=None)
+    bp = tmp_path / "mixed.teach"
+    T.save(bundle, bp)
+    bundle = T.load(bp)
+    assert bundle["models"]["right_wrist"]["meta"]["moving_cam"] is True
+    assert not bundle["models"]["top"]["meta"].get("moving_cam")
+
+    ok_top = run([(APPLE, (12, 12))], [(APPLE, (20, 12))])
+    assert T.check_multi(bundle, {"top": ok_top, "right_wrist": mk_wrist(stages)}) == []
+    cl_mix = T.check_multi(bundle, {"top": ok_top, "right_wrist": mk_wrist([stages[0], stages[1], stages[2], stages[3], wrong_end])})
+    assert len(cl_mix) >= 1 and all(c["cam"] == "right_wrist" and c["box"] is None for c in cl_mix)
+
+
+
 
 
 

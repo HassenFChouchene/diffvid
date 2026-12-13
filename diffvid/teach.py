@@ -168,7 +168,26 @@ def estimate_camera_drift(ref_rgb: np.ndarray, cur_rgb: np.ndarray, static_mask_
 
 def _zoom_boxes_from_mask(changed: np.ndarray, zones: np.ndarray, workspace: np.ndarray) -> list[list[float]]:
     """Return 1-2 tight normalized crop boxes [x0,y0,x1,y1] covering active object zones at 2-4x zoom."""
-    ch_any = changed.any(0) if (changed is not None and len(changed)) else np.zeros((G, G), bool)
+    # When the task has 2 compact learned task regions (e.g. two sorting bowls/dishes), zoom tightly onto each region
+    if zones is not None and len(zones) == 2:
+        z_crops = []
+        for zm in zones:
+            if not np.any(zm):
+                continue
+            zb = _box(zm)
+            pad_z = 0.03
+            c = [max(0.0, round(zb[0] - pad_z, 4)), max(0.0, round(zb[1] - pad_z, 4)),
+                 min(1.0, round(zb[2] + pad_z, 4)), min(1.0, round(zb[3] + pad_z, 4))]
+            if 0.01 < (c[2] - c[0]) * (c[3] - c[1]) <= 0.35:
+                z_crops.append(c)
+        if len(z_crops) == 2:
+            return z_crops
+    if changed is not None and len(changed):
+        ch_any = (changed.sum(0) >= 2) if len(changed) >= 4 else changed.any(0)
+        if not ch_any.any():
+            ch_any = changed.any(0)
+    else:
+        ch_any = np.zeros((G, G), bool)
     z_any = np.any(zones, axis=0) if (zones is not None and len(zones)) else np.zeros((G, G), bool)
     base = ch_any | z_any
     if not base.any():
@@ -300,8 +319,18 @@ def _learn_region_zoom(states: list[dict], changed: np.ndarray, zones: np.ndarra
     # Ordered from most conservative to most sensitive: only tighten if Start-as-End proves this task's object needs it
     cand_cfgs = [(5, ZOOM_FLOOR), (4, ZOOM_FLOOR), (3, ZOOM_FLOOR), (2, ZOOM_FLOOR), (3, 0.42), (2, 0.42)]
     kept_boxes, kept_zf, kept_zv, kept_thr, kept_mc = [], [], [], [], []
+    kept_zc, kept_zc_bar = [], []
+    ones_g = np.ones((G, G), bool)
     for ci in range(k_z):
         ZF, ZV = all_zf[ci], all_zv[ci]
+        # Zoomed order-invariant (k=1) content bank for tight per-region crops (catches wrong-size/wrong-type items inside bowls)
+        z_cont = np.stack([zone_layout(ZF[r], ZV[r], ones_g, k=1) for r in range(n)])
+        sc1 = z_cont @ z_cont.T
+        zc_loo = max(1.0 - float(np.delete(sc1[r], r).max()) for r in range(n))
+        # Activate zoomed content bar only on compact learned-zone crops (e.g. sorting bowls) with real demo variation
+        zb_area = (zboxes[ci][2] - zboxes[ci][0]) * (zboxes[ci][3] - zboxes[ci][1])
+        has_zones = zones is not None and len(zones) >= 1
+        zc_bar = max(0.048, zc_loo * 1.35) if (has_zones and n >= 3 and zb_area <= 0.35 and 0.005 < zc_loo <= 0.08) else 9.0
         loo_list = []
         for r in range(n):
             sim = window_max_sim(ZF[r], [ZF[k] for k in range(n) if k != r],
@@ -357,6 +386,8 @@ def _learn_region_zoom(states: list[dict], changed: np.ndarray, zones: np.ndarra
             kept_zv.append(np.stack(ZV))
             kept_thr.append(bar_sel)
             kept_mc.append(int(mc_sel))
+            kept_zc.append(z_cont.astype(np.float16))
+            kept_zc_bar.append(float(zc_bar))
     if not kept_boxes:
         return {}
     return dict(
@@ -365,6 +396,8 @@ def _learn_region_zoom(states: list[dict], changed: np.ndarray, zones: np.ndarra
         Zv_bank=np.stack(kept_zv, axis=0),               # (K, n, G, G)
         zoom_thr=np.stack(kept_thr, axis=0),             # (K, G, G)
         zoom_min_cells=np.array(kept_mc, np.int32),      # (K,) self-calibrated per crop
+        zoom_content=np.stack(kept_zc, axis=0),          # (K, n, D) zoomed k=1 content descriptors
+        zoom_content_bar=np.array(kept_zc_bar, np.float32),
     )
 
 
@@ -626,6 +659,22 @@ def _check_region_zoom(model: dict, s: dict, claims: list[dict], zones: np.ndarr
                 text=f"{colour(s['end_img'], fb)} small/thin object here ({where(fb)}) at the end; differs from all {model['meta']['n_runs']} good runs (zoomed check)",
                 evidence=f"zoomed look {peak:.2f} vs bar {bar:.2f} ({int(comp.sum())} zoomed cells)",
             ))
+        if not any(c.get("box") and _touch(c["box"], zbox, m=0.0) for c in claims + out):
+            if "zoom_content" in model and "zoom_content_bar" in model and ci < len(model["zoom_content_bar"]):
+                zc_bar = float(model["zoom_content_bar"][ci])
+                if zc_bar < 1.0 and float(zv.mean()) >= 0.70:
+                    zc_cur = zone_layout(zf, zv, np.ones((G, G), bool), k=1)
+                    zc_bank = model["zoom_content"][ci].astype(np.float32)
+                    zc_d = 1.0 - float((zc_bank @ zc_cur).max())
+                    if zc_d > zc_bar:
+                        out.append(dict(
+                            kind="WRONG STATE",
+                            box=zbox,
+                            score=round(zc_d / max(zc_bar, 1e-6), 3),
+                            since="end",
+                            text=f"contents in {where(zbox)} differ from all {model['meta']['n_runs']} good runs (zoomed content check)",
+                            evidence=f"zoomed content dist {zc_d:.3f} > bar {zc_bar:.3f} ({zc_d / max(zc_bar, 1e-6):.2f}x)",
+                        ))
     return out
 
 
@@ -1739,31 +1788,275 @@ def load(path):
     return _unpack_submodel(z, meta, prefix="")
 
 
+def _is_moving_cam_name(name: str | None) -> bool:
+    """Heuristic: camera names like 'wrist', 'left_wrist', 'hand', 'ego', 'head', 'gripper' are moving/wrist cameras."""
+    if not name:
+        return False
+    low = str(name).lower()
+    return any(tok in low for tok in ("wrist", "hand", "ego", "gripper", "eye_in_hand", "head_cam"))
+
+
+def wrist_state(run, fps=10, cam=None):
+    """Extract ego-motion-safe DINOv2 global + 16x16 patch sequence for a moving/wrist camera (no robot cut-out)."""
+    from .core import fingerprints
+    frames = run if isinstance(run, np.ndarray) else load_run(run, fps=fps, cam=cam)
+    g_fp, p_fp = fingerprints(frames)
+    g_fp = np.asarray(g_fp, dtype=np.float32)
+    g_fp /= np.maximum(np.linalg.norm(g_fp, axis=-1, keepdims=True), 1e-8)
+    p_fp = np.asarray(p_fp, dtype=np.float32).reshape(len(frames), 16, 16, -1)
+    p_fp /= np.maximum(np.linalg.norm(p_fp, axis=-1, keepdims=True), 1e-8)
+    tail = min(3, len(frames))
+    end_p = p_fp[-tail:].mean(0)
+    end_p /= np.maximum(np.linalg.norm(end_p, axis=-1, keepdims=True), 1e-8)
+    return dict(
+        G_seq=g_fp,                     # (T, D)
+        end_p=end_p,                    # (16, 16, D)
+        start_img=frames[0],
+        end_img=frames[-1],
+        n=len(frames),
+        moving_cam=True,
+    )
+
+
+def teach_wrist(states: list[dict], runs=(), task="", fps=10, log=print, bad_states: list[dict] | None = None) -> dict:
+    """Teach a moving/wrist-camera verifier from good runs using DTW-aligned key-moment checkpoints
+    (15%, 35%, 55%, 75%, 95%) + LOO-calibrated 16x16 end-view patch bank + optional `--bad` contrastive probe."""
+    from .core import compare
+    n = len(states)
+    if n < 2:
+        raise ValueError("teach_wrist needs at least 2 good runs (3-5 recommended)")
+    g0 = states[0]["G_seq"]
+    L0 = len(g0)
+    all_g = [g0]
+    paths = [None]
+    sa0, ea0 = 0, L0
+    for r in range(1, n):
+        gr = states[r]["G_seq"]
+        # Align via DTW on global DINOv2 fingerprints
+        try:
+            res = compare((g0, np.zeros((L0, 1, g0.shape[-1]), np.float32)),
+                          (gr, np.zeros((len(gr), 1, gr.shape[-1]), np.float32)),
+                          fps=fps, fp="global", spatial=False)
+            sa, ea = res["trim_a"]
+            sb, eb = res["trim_b"]
+            if r == 1:
+                sa0, ea0 = sa, ea
+            all_g.append(gr[sb:eb])
+            paths.append(res["path"])
+        except Exception:
+            all_g.append(gr)
+            paths.append([(int(round(t * (len(gr) - 1) / max(1, L0 - 1))), t) for t in range(len(gr))])
+    all_g[0] = g0[sa0:ea0]
+    L = len(all_g[0])
+
+    # Frame-to-frame velocity on reference run to snap anchors to stable grasp/contact moments
+    vel = np.ones(max(1, L), np.float32)
+    if L > 2:
+        vel[1:] = 1.0 - (all_g[0][1:] * all_g[0][:-1]).sum(-1)
+        vel[0] = vel[1]
+
+    vecs_list, bars_list, loos_list, fracs_list = [], [], [], []
+    if L >= 6:
+        for frac in (0.15, 0.35, 0.55, 0.75, 0.95):
+            lo = max(0, int((frac - 0.06) * L))
+            hi = min(L - 1, int((frac + 0.06) * L))
+            t_a = int(lo + np.argmin(vel[lo:hi + 1])) if hi >= lo else int(np.clip(frac * L, 0, L - 1))
+            m_vecs = []
+            for r_idx in range(n):
+                gr = all_g[r_idx]
+                if r_idx == 0:
+                    t_r = t_a
+                else:
+                    p = paths[r_idx]
+                    best_pair = min(p, key=lambda ij: abs(ij[0] - t_a)) if p else (t_a, int(frac * (len(gr) - 1)))
+                    t_r = int(np.clip(best_pair[1], 0, len(gr) - 1))
+                w0, w1 = max(0, t_r - 1), min(len(gr), t_r + 2)
+                v = gr[w0:w1].mean(0)
+                v /= max(float(np.linalg.norm(v)), 1e-8)
+                m_vecs.append(v)
+            V = np.stack(m_vecs, axis=0)                                # (N, D)
+            d_loo = [float(1.0 - (all_g[r_idx] @ np.delete(V, r_idx, axis=0).T).max()) for r_idx in range(n)]
+            loo_max = max(d_loo)
+            if loo_max > 0.30:                                          # view too varied at this moment -> skip
+                continue
+            bar = max(0.18, loo_max * 1.35 + 0.04)
+            vecs_list.append(V.astype(np.float16))
+            bars_list.append(bar)
+            loos_list.append(loo_max)
+            fracs_list.append(float(t_a) / max(1.0, float(L)))
+
+    # Whole-frame global end-view bank (LOO-calibrated, box=None -> never draws bogus corner boxes on rotated wrist frames)
+    end_g = np.stack([g[-min(3, len(g)):].mean(0) for g in all_g]).astype(np.float32)
+    end_g /= np.maximum(np.linalg.norm(end_g, axis=-1, keepdims=True), 1e-8)
+    end_loo = [float(1.0 - (end_g[r] @ np.delete(end_g, r, axis=0).T).max()) for r in range(n)]
+    end_loo_max = max(end_loo)
+    wrist_end_bar = max(0.22, end_loo_max * 1.40 + 0.05)
+
+    # LOO-calibrated duration watchdog for moving/wrist cameras (catches stalled runs cleanly with box=None)
+    durs = np.array([len(s["G_seq"]) / max(float(fps), 1e-6) for s in states], dtype=np.float32)
+    over = max(0.0, max(float(durs[r] - np.delete(durs, r).max()) for r in range(n)))
+    slow_bar = float(durs.max() + over)
+    timeout_bar = max(slow_bar * 1.35, float(durs.max()) * 1.75)
+
+    # Optional contrastive --bad probe on wrist global sequence (best-matching bad vs good end/contact)
+    contra = {}
+    if bad_states:
+        u_g = end_g
+        u_b = np.stack([bs["G_seq"][-min(3, len(bs["G_seq"])):].mean(0) for bs in bad_states])
+        u_b /= np.maximum(np.linalg.norm(u_b, axis=-1, keepdims=True), 1e-8)
+        u_bm = u_b.mean(0)
+        u_bm /= max(float(np.linalg.norm(u_bm)), 1e-8)
+        s_g_loo = []
+        for r in range(n):
+            ugo = np.delete(u_g, r, axis=0).mean(0)
+            ugo /= max(float(np.linalg.norm(ugo)), 1e-8)
+            wr = ugo - u_bm
+            wn = float(np.linalg.norm(wr))
+            s_g_loo.append(float(np.dot(u_g[r], wr / wn)) if wn > 1e-6 else -1.0)
+        uga = u_g.mean(0)
+        uga /= max(float(np.linalg.norm(uga)), 1e-8)
+        wf = uga - u_bm
+        wn = float(np.linalg.norm(wf))
+        if wn > 1e-6:
+            wf /= wn
+            s_bm = float((u_b @ wf).max())
+            s_gm = float(min(s_g_loo))
+            if s_gm > s_bm + 0.08 and s_bm < -0.05:
+                thr = min(-0.02, s_gm - 0.60 * (s_gm - s_bm))
+                contra = dict(
+                    wrist_contra_w=wf.astype(np.float32),
+                    wrist_contra_thr=np.array(thr, dtype=np.float32),
+                    wrist_contra_gmin=np.array(s_gm, dtype=np.float32),
+                    wrist_contra_bsc=np.array(s_bm, dtype=np.float32),
+                )
+
+    meta = dict(version=1, moving_cam=True, task=task, runs=[str(x) for x in runs], n_runs=n, fps=fps,
+                zones=[], n_checkpoints=len(vecs_list), has_contrastive=bool(contra),
+                dur_lo=round(float(durs.min()), 2), dur_hi=round(float(durs.max()), 2),
+                slow_bar=round(float(slow_bar), 2), timeout_bar=round(float(timeout_bar), 2))
+    if log:
+        log(f"taught wrist/moving camera from {n} good runs: {len(vecs_list)} key-moment checkpoint(s), "
+            f"normal duration {durs.min():.1f}-{durs.max():.1f} s"
+            + (" + 1 contrastive detector" if contra else ""))
+    out = dict(
+        meta=meta,
+        wrist_end_g=end_g.astype(np.float16),
+        wrist_end_bar=np.array(wrist_end_bar, dtype=np.float32),
+        wrist_end_loo=np.array(end_loo_max, dtype=np.float32),
+        preview=states[0]["end_img"],
+        **contra,
+    )
+    if vecs_list:
+        out.update(
+            wrist_ckpt_vecs=np.stack(vecs_list, axis=0),
+            wrist_ckpt_bar=np.array(bars_list, dtype=np.float32),
+            wrist_ckpt_loo=np.array(loos_list, dtype=np.float32),
+            wrist_ckpt_frac=np.array(fracs_list, dtype=np.float32),
+        )
+    return out
+
+
+def check_wrist(model: dict, s: dict) -> list[dict]:
+    """Verify a moving/wrist-camera run against a taught wrist model (key-moment checkpoints + end-view patch check)."""
+    claims = []
+    bg = s["G_seq"].astype(np.float32)
+    if "wrist_ckpt_vecs" in model and len(model["wrist_ckpt_vecs"]) > 0 and len(bg) > 0:
+        vecs = model["wrist_ckpt_vecs"].astype(np.float32)
+        bars = model["wrist_ckpt_bar"].astype(np.float32)
+        loos = model["wrist_ckpt_loo"].astype(np.float32)
+        fracs = model["wrist_ckpt_frac"].astype(np.float32)
+        for m in range(len(vecs)):
+            d_best = float(1.0 - (bg @ vecs[m].T).max())
+            if d_best > float(bars[m]):
+                claims.append(dict(
+                    kind="MISSED STEP",
+                    box=None,
+                    score=round(d_best / max(float(bars[m]), 1e-6), 3),
+                    text=f"wrist checkpoint {m + 1} (~{float(fracs[m]):.0%} through task) was never reached",
+                    evidence=f"closest wrist frame dist {d_best:.3f} > bar {float(bars[m]):.3f} (good runs <= {float(loos[m]):.3f}, learnt leave-one-out)",
+                ))
+    if "wrist_end_g" in model and len(bg) > 0:
+        eg_bank = model["wrist_end_g"].astype(np.float32)
+        e_cur = bg[-min(3, len(bg)):].mean(0)
+        e_cur /= max(float(np.linalg.norm(e_cur)), 1e-8)
+        d_end = float(1.0 - (e_cur @ eg_bank.T).max())
+        bar_e = float(model["wrist_end_bar"])
+        loo_e = float(model["wrist_end_loo"])
+        if d_end > bar_e:
+            claims.append(dict(
+                kind="WRONG STATE",
+                box=None,
+                score=round(d_end / max(bar_e, 1e-6), 3),
+                since="end",
+                text=f"wrist final view looks unlike all {model['meta']['n_runs']} good runs",
+                evidence=f"whole-view dist {d_end:.3f} > bar {bar_e:.3f} (good runs <= {loo_e:.3f}, learnt leave-one-out)",
+            ))
+    tbar = model["meta"].get("timeout_bar")
+    if tbar is not None and len(bg) > 0:
+        fps = float(model["meta"].get("fps", 10))
+        dur = len(bg) / max(fps, 1e-6)
+        hi = float(model["meta"].get("dur_hi", dur))
+        lo = float(model["meta"].get("dur_lo", dur))
+        if dur > float(model["meta"].get("slow_bar", tbar)):
+            claims.append(dict(
+                kind="SLOWER",
+                box=None,
+                score=round(dur / max(hi, 1e-6), 3),
+                text=f"run duration {dur:.1f} s: slower than every good run ({lo:.1f}-{hi:.1f} s)",
+                evidence=f"bar {float(model['meta'].get('slow_bar', tbar)):.1f} s, learnt leave-one-out",
+            ))
+    if "wrist_contra_w" in model and len(bg) > 0:
+        u = bg[-min(3, len(bg)):].mean(0).astype(np.float32)
+        u /= max(float(np.linalg.norm(u)), 1e-8)
+        sc = float(np.dot(u, model["wrist_contra_w"].astype(np.float32)))
+        thr = float(model["wrist_contra_thr"])
+        if sc < thr:
+            claims.append(dict(
+                kind="KNOWN FAILURE",
+                box=None,
+                score=round(thr - sc, 3),
+                since="end",
+                text="wrist end view matches a taught failure pattern",
+                evidence=f"good-vs-bad score {sc:.3f} < bar {thr:.3f} (good runs >= {float(model['wrist_contra_gmin']):.3f}, taught fail {float(model['wrist_contra_bsc']):.3f})",
+            ))
+    return claims
+
+
 def teach_multi(states_by_cam: dict[str, list[dict]], runs=(), task="", log=print,
-                bad_states_by_cam: dict[str, list[dict]] | None = None) -> dict:
-    """Teach a multi-camera bundle from synchronized fixed cameras (each view learns its own LOO bars)."""
+                bad_states_by_cam: dict[str, list[dict]] | None = None,
+                moving_cams: set[str] | None = None, fps: int = 10) -> dict:
+    """Teach a multi-camera bundle from synchronized cameras (supports both fixed and moving/wrist views)."""
     cams = list(states_by_cam.keys())
     if len(cams) < 2:
         raise ValueError("teach_multi needs at least 2 cameras")
+    mc_set = set(moving_cams or ())
     models = {}
     for c in cams:
         clog = (lambda msg, _c=c: log(f"[{_c}] {msg}")) if log else None
         bads = (bad_states_by_cam or {}).get(c) or []
-        models[c] = teach(states_by_cam[c], runs=runs, task=task, log=clog, bad_states=bads)
+        if c in mc_set or (states_by_cam[c] and states_by_cam[c][0].get("moving_cam")):
+            models[c] = teach_wrist(states_by_cam[c], runs=runs, task=task, fps=fps, log=clog, bad_states=bads)
+        else:
+            models[c] = teach(states_by_cam[c], runs=runs, task=task, log=clog, bad_states=bads)
     n = len(states_by_cam[cams[0]])
-    meta = dict(version=2, multi_cam=True, cams=cams, task=task, runs=[str(x) for x in runs], n_runs=n)
+    meta = dict(version=2, multi_cam=True, cams=cams, moving_cams=[c for c in cams if models[c]["meta"].get("moving_cam")],
+                task=task, runs=[str(x) for x in runs], n_runs=n)
     return dict(multi_cam=True, cams=cams, models=models, meta=meta)
 
 
 def check_multi(bundle: dict, states_by_cam: dict[str, dict], small_parts: bool = False,
                 ignore_distractors: bool = False) -> list[dict]:
-    """Check a multi-camera run against a multi-camera `.teach` bundle; fuses all views and tags each claim with its camera."""
+    """Check a multi-camera run against a multi-camera `.teach` bundle; fuses fixed & wrist views and tags each claim."""
     claims = []
     for c in bundle["cams"]:
         if c not in states_by_cam:
             continue
-        sub_claims = check(bundle["models"][c], states_by_cam[c],
-                           small_parts=small_parts, ignore_distractors=ignore_distractors)
+        sub_m = bundle["models"][c]
+        if sub_m["meta"].get("moving_cam"):
+            sub_claims = check_wrist(sub_m, states_by_cam[c])
+        else:
+            sub_claims = check(sub_m, states_by_cam[c],
+                               small_parts=small_parts, ignore_distractors=ignore_distractors)
         for cl in sub_claims:
             cl = dict(cl)
             cl["cam"] = c
@@ -2597,7 +2890,9 @@ def _args(prog, extra):
     ap.add_argument("--cam", default=None,
                     help="camera name for LeRobot datasets (default: auto-pick a fixed camera and list available ones)")
     ap.add_argument("--cams", default=None,
-                    help="comma-separated fixed camera names for multi-camera fusion (e.g. 'logitech_1,logitech_2')")
+                    help="comma-separated camera names for multi-camera fusion (e.g. 'top,right_wrist'; wrist/hand/ego cams auto-use moving-camera mode)")
+    ap.add_argument("--moving-cam", action="store_true",
+                    help="moving / wrist / ego-camera mode (skips fixed-camera robot cut-out; verifies DTW-aligned key-moment checkpoints + end view)")
     ap.add_argument("--fps", type=int, default=10)
     ap.add_argument("--mask-model", help="trained robot cut-out (separate package); default: Grounding DINO + SAM 2.1")
     extra(ap)
@@ -2642,12 +2937,16 @@ def main_teach(argv):
     mm = _mask(args)
     cams = _parse_cams(args.cams)
     if len(cams) >= 2:
+        moving_set = {c for c in cams if args.moving_cam or _is_moving_cam_name(c)}
         states_by_cam = {c: [] for c in cams}
         for i, r in enumerate(runs, 1):
             print(f"[{i}/{len(runs)}] {r} (cams: {', '.join(cams)})", flush=True)
             for ci, c in enumerate(cams):
                 r_spec, r_cam = _cam_spec(r, ci, c)
-                states_by_cam[c].append(run_state(r_spec, fps=args.fps, cam=r_cam, mask_model=mm, fine=True))
+                if c in moving_set:
+                    states_by_cam[c].append(wrist_state(r_spec, fps=args.fps, cam=r_cam))
+                else:
+                    states_by_cam[c].append(run_state(r_spec, fps=args.fps, cam=r_cam, mask_model=mm, fine=True))
         bad_by_cam = None
         if args.bad:
             bad_runs = expand_runs(args.bad)
@@ -2656,9 +2955,13 @@ def main_teach(argv):
                 print(f"[bad {i}/{len(bad_runs)}] {r} (cams: {', '.join(cams)})", flush=True)
                 for ci, c in enumerate(cams):
                     r_spec, r_cam = _cam_spec(r, ci, c)
-                    bad_by_cam[c].append(run_state(r_spec, fps=args.fps, cam=r_cam, mask_model=mm, fine=True))
+                    if c in moving_set:
+                        bad_by_cam[c].append(wrist_state(r_spec, fps=args.fps, cam=r_cam))
+                    else:
+                        bad_by_cam[c].append(run_state(r_spec, fps=args.fps, cam=r_cam, mask_model=mm, fine=True))
         first_spec = _cam_spec(runs[0], 0, cams[0])[0]
-        bundle = teach_multi(states_by_cam, runs=runs, task=task_text(first_spec), bad_states_by_cam=bad_by_cam)
+        bundle = teach_multi(states_by_cam, runs=runs, task=task_text(first_spec), bad_states_by_cam=bad_by_cam,
+                             moving_cams=moving_set, fps=args.fps)
         bundle["meta"]["fps"] = args.fps
         for c in cams:
             bundle["models"][c]["meta"].update(fps=args.fps, cam=c)
@@ -2684,6 +2987,25 @@ def main_teach(argv):
             for i, r in enumerate(runs, 1)
         ], rep)
         print(f"wrote {args.out} (multi-camera: {', '.join(cams)}; teach report: {rep})")
+        return 0
+    if args.moving_cam or _is_moving_cam_name(args.cam):
+        w_states = []
+        for i, r in enumerate(runs, 1):
+            print(f"[{i}/{len(runs)}] {r} (moving/wrist cam)", flush=True)
+            w_states.append(wrist_state(r, fps=args.fps, cam=args.cam))
+        w_bad = []
+        if args.bad:
+            bad_runs = expand_runs(args.bad)
+            for i, r in enumerate(bad_runs, 1):
+                print(f"[bad {i}/{len(bad_runs)}] {r} (moving/wrist cam)", flush=True)
+                w_bad.append(wrist_state(r, fps=args.fps, cam=args.cam))
+        model = teach_wrist(w_states, runs=runs, task=task_text(runs[0]), fps=args.fps, bad_states=w_bad)
+        model["meta"].update(fps=args.fps, cam=args.cam)
+        save(model, args.out)
+        rep = str(Path(args.out).with_suffix(".teach.html"))
+        write_report(model, [dict(name=f"good run {i}: {r}", claims=[], end_img=s["end_img"])
+                             for i, (r, s) in enumerate(zip(runs, w_states), 1)], rep)
+        print(f"wrote {args.out} (moving/wrist camera; teach report: {rep})")
         return 0
     states, logs = [], []
     for i, r in enumerate(runs, 1):
@@ -2779,8 +3101,11 @@ def main_update(argv):
                     r_spec, r_cam = _cam_spec(r, ci, c)
                     fb = load_run(r_spec, fps=fps, cam=r_cam)
                     frames_by_cam[c] = fb
-                    states_by_cam[c] = run_state(fb, fps=fps, cam=r_cam, mask_model=mm, fine=args.small_parts,
-                                                 spec=r_spec, align_model=model["models"][c])
+                    if model["models"][c]["meta"].get("moving_cam"):
+                        states_by_cam[c] = wrist_state(fb, fps=fps, cam=r_cam)
+                    else:
+                        states_by_cam[c] = run_state(fb, fps=fps, cam=r_cam, mask_model=mm, fine=args.small_parts,
+                                                     spec=r_spec, align_model=model["models"][c])
                 claims = check_multi(model, states_by_cam, small_parts=args.small_parts,
                                      ignore_distractors=args.ignore_distractors)
                 info = ""
@@ -2848,6 +3173,44 @@ def main_update(argv):
         print(f"checked {len(results)} run(s) across {len(cams)} cameras: {n_ok} passed, {n_diff} passed with differences, {n_bad} failed - report {out}")
         return 1 if n_bad else 0
     cam = args.cam if args.cam is not None else model["meta"].get("cam")
+    if model["meta"].get("moving_cam"):
+        runs = expand_runs(args.runs, args.episodes)
+        out, single = Path(args.out), len(runs) == 1
+        results, ref_frames = [], {}
+        ref0 = model["meta"]["runs"][0] if model["meta"].get("runs") else None
+        for i, r in enumerate(runs, 1):
+            try:
+                fb = load_run(r, fps=fps, cam=cam)
+                ws = wrist_state(fb, fps=fps, cam=cam)
+                claims = check_wrist(model, ws)
+                for cl in claims:
+                    cl["type"] = "failure" if cl["kind"] in END_KINDS else "difference"
+                fails = [cl for cl in claims if cl["type"] == "failure"]
+                print(f"[{i}/{len(runs)}] {r}: " + (f"FAIL ({len(fails)})" if fails else "PASS"), flush=True)
+                for cl in claims:
+                    print(f"    {cl['kind']:10s} {cl['text']}  [{cl['evidence']}]")
+                href = None
+                if ref0 is not None:
+                    try:
+                        if ref0 not in ref_frames:
+                            ref_frames[ref0] = load_run(ref0, fps=fps, cam=cam)
+                        vid = out if single else out.with_name(f"{out.stem}_{i:02d}_{_slug(r)}.html")
+                        write_video_report(model, ref0, r, ref_frames[ref0], fb, claims, vid, fps=fps, ref_note="wrist/moving camera")
+                        href = vid.name
+                    except Exception:
+                        pass
+                results.append(dict(name=r, claims=claims, end_img=ws["end_img"], href=href))
+            except Exception as exc:
+                results.append(dict(name=r, claims=[dict(kind="ERROR", type="error", text=str(exc), box=[0, 0, 0, 0], evidence="")], end_img=None))
+                print(f"[{i}/{len(runs)}] {r}: ERROR {exc}", flush=True)
+        if not single or not results[0].get("href"):
+            write_report(model, results, out)
+        failed = lambda x: any(c.get("type") in ("failure", "error") for c in x["claims"])
+        if args.json:
+            Path(args.json).write_text(json.dumps([dict(run=x["name"], failed=failed(x), claims=x["claims"]) for x in results], indent=1), encoding="utf-8")
+        n_bad = sum(1 for x in results if failed(x))
+        print(f"checked {len(results)} run(s) (moving/wrist cam): {len(results) - n_bad} passed, {n_bad} failed - report {out}")
+        return 1 if n_bad else 0
     mm = _mask(args)
     add_good_states, add_good_runs = [], []
     if args.add_good:
@@ -2913,8 +3276,11 @@ def main_check(argv):
                     r_spec, r_cam = _cam_spec(r, ci, c)
                     fb = load_run(r_spec, fps=fps, cam=r_cam)
                     frames_by_cam[c] = fb
-                    states_by_cam[c] = run_state(fb, fps=fps, cam=r_cam, mask_model=mm, fine=args.small_parts,
-                                                 spec=r_spec, align_model=model["models"][c])
+                    if model["models"][c]["meta"].get("moving_cam"):
+                        states_by_cam[c] = wrist_state(fb, fps=fps, cam=r_cam)
+                    else:
+                        states_by_cam[c] = run_state(fb, fps=fps, cam=r_cam, mask_model=mm, fine=args.small_parts,
+                                                     spec=r_spec, align_model=model["models"][c])
                 claims = check_multi(model, states_by_cam, small_parts=args.small_parts,
                                      ignore_distractors=args.ignore_distractors)
                 info = ""
@@ -2982,6 +3348,44 @@ def main_check(argv):
         print(f"checked {len(results)} run(s) across {len(cams)} cameras: {n_ok} passed, {n_diff} passed with differences, {n_bad} failed - report {out}")
         return 1 if n_bad else 0
     cam = args.cam if args.cam is not None else model["meta"].get("cam")
+    if model["meta"].get("moving_cam"):
+        runs = expand_runs(args.runs, args.episodes)
+        out, single = Path(args.out), len(runs) == 1
+        results, ref_frames = [], {}
+        ref0 = model["meta"]["runs"][0] if model["meta"].get("runs") else None
+        for i, r in enumerate(runs, 1):
+            try:
+                fb = load_run(r, fps=fps, cam=cam)
+                ws = wrist_state(fb, fps=fps, cam=cam)
+                claims = check_wrist(model, ws)
+                for cl in claims:
+                    cl["type"] = "failure" if cl["kind"] in END_KINDS else "difference"
+                fails = [cl for cl in claims if cl["type"] == "failure"]
+                print(f"[{i}/{len(runs)}] {r}: " + (f"FAIL ({len(fails)})" if fails else "PASS"), flush=True)
+                for cl in claims:
+                    print(f"    {cl['kind']:10s} {cl['text']}  [{cl['evidence']}]")
+                href = None
+                if ref0 is not None:
+                    try:
+                        if ref0 not in ref_frames:
+                            ref_frames[ref0] = load_run(ref0, fps=fps, cam=cam)
+                        vid = out if single else out.with_name(f"{out.stem}_{i:02d}_{_slug(r)}.html")
+                        write_video_report(model, ref0, r, ref_frames[ref0], fb, claims, vid, fps=fps, ref_note="wrist/moving camera")
+                        href = vid.name
+                    except Exception:
+                        pass
+                results.append(dict(name=r, claims=claims, end_img=ws["end_img"], href=href))
+            except Exception as exc:
+                results.append(dict(name=r, claims=[dict(kind="ERROR", type="error", text=str(exc), box=[0, 0, 0, 0], evidence="")], end_img=None))
+                print(f"[{i}/{len(runs)}] {r}: ERROR {exc}", flush=True)
+        if not single or not results[0].get("href"):
+            write_report(model, results, out)
+        failed = lambda x: any(c.get("type") in ("failure", "error") for c in x["claims"])
+        if args.json:
+            Path(args.json).write_text(json.dumps([dict(run=x["name"], failed=failed(x), claims=x["claims"]) for x in results], indent=1), encoding="utf-8")
+        n_bad = sum(1 for x in results if failed(x))
+        print(f"checked {len(results)} run(s) (moving/wrist cam): {len(results) - n_bad} passed, {n_bad} failed - report {out}")
+        return 1 if n_bad else 0
     if args.objects and not model["meta"].get("objects"):
         print(f"note: --objects ignored because {args.model} was taught without --objects; "
               "re-run 'diffvid teach ... --objects' first to enable SAM 2.1 tracking.", flush=True)
