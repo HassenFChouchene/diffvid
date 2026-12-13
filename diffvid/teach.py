@@ -33,9 +33,9 @@ from .world.models import patch_tokens_reg_layers
 R.COLORS.update({"UNEXPECTED": "#dc2626", "INCOMPLETE": "#ea580c", "WRONG TARGET": "#c026d3", "WRONG STATE": "#0891b2",
                  "WRONG SPOT": "#7c3aed", "SPOT EMPTY": "#a16207", "WRONG LAYOUT": "#0e7490", "VANISHED": "#be123c",
                  "ALREADY DONE": "#d97706", "CAMERA MOVED": "#9333ea", "TIMEOUT": "#b91c1c",
-                 "MISSED STEP": "#c2410c", "KNOWN FAILURE": "#be123c"})
+                 "MISSED STEP": "#c2410c", "KNOWN FAILURE": "#be123c", "MID-RUN FAIL": "#dc2626"})
 R.FAILS.update({"UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT",
-                "VANISHED", "CAMERA MOVED", "TIMEOUT", "MISSED STEP", "KNOWN FAILURE"})
+                "VANISHED", "CAMERA MOVED", "TIMEOUT", "MISSED STEP", "KNOWN FAILURE", "MID-RUN FAIL"})
 
 WIN = 2              # +-2 cells (about +-6 % of the frame) of position tolerance against good runs
 CHANGE_THR = 0.35    # start-vs-end distance (same run) that counts as "something changed here"
@@ -319,18 +319,8 @@ def _learn_region_zoom(states: list[dict], changed: np.ndarray, zones: np.ndarra
     # Ordered from most conservative to most sensitive: only tighten if Start-as-End proves this task's object needs it
     cand_cfgs = [(5, ZOOM_FLOOR), (4, ZOOM_FLOOR), (3, ZOOM_FLOOR), (2, ZOOM_FLOOR), (3, 0.42), (2, 0.42)]
     kept_boxes, kept_zf, kept_zv, kept_thr, kept_mc = [], [], [], [], []
-    kept_zc, kept_zc_bar = [], []
-    ones_g = np.ones((G, G), bool)
     for ci in range(k_z):
         ZF, ZV = all_zf[ci], all_zv[ci]
-        # Zoomed order-invariant (k=1) content bank for tight per-region crops (catches wrong-size/wrong-type items inside bowls)
-        z_cont = np.stack([zone_layout(ZF[r], ZV[r], ones_g, k=1) for r in range(n)])
-        sc1 = z_cont @ z_cont.T
-        zc_loo = max(1.0 - float(np.delete(sc1[r], r).max()) for r in range(n))
-        # Activate zoomed content bar only on compact learned-zone crops (e.g. sorting bowls) with real demo variation
-        zb_area = (zboxes[ci][2] - zboxes[ci][0]) * (zboxes[ci][3] - zboxes[ci][1])
-        has_zones = zones is not None and len(zones) >= 1
-        zc_bar = max(0.048, zc_loo * 1.35) if (has_zones and n >= 3 and zb_area <= 0.35 and 0.005 < zc_loo <= 0.08) else 9.0
         loo_list = []
         for r in range(n):
             sim = window_max_sim(ZF[r], [ZF[k] for k in range(n) if k != r],
@@ -386,8 +376,6 @@ def _learn_region_zoom(states: list[dict], changed: np.ndarray, zones: np.ndarra
             kept_zv.append(np.stack(ZV))
             kept_thr.append(bar_sel)
             kept_mc.append(int(mc_sel))
-            kept_zc.append(z_cont.astype(np.float16))
-            kept_zc_bar.append(float(zc_bar))
     if not kept_boxes:
         return {}
     return dict(
@@ -396,8 +384,6 @@ def _learn_region_zoom(states: list[dict], changed: np.ndarray, zones: np.ndarra
         Zv_bank=np.stack(kept_zv, axis=0),               # (K, n, G, G)
         zoom_thr=np.stack(kept_thr, axis=0),             # (K, G, G)
         zoom_min_cells=np.array(kept_mc, np.int32),      # (K,) self-calibrated per crop
-        zoom_content=np.stack(kept_zc, axis=0),          # (K, n, D) zoomed k=1 content descriptors
-        zoom_content_bar=np.array(kept_zc_bar, np.float32),
     )
 
 
@@ -659,22 +645,6 @@ def _check_region_zoom(model: dict, s: dict, claims: list[dict], zones: np.ndarr
                 text=f"{colour(s['end_img'], fb)} small/thin object here ({where(fb)}) at the end; differs from all {model['meta']['n_runs']} good runs (zoomed check)",
                 evidence=f"zoomed look {peak:.2f} vs bar {bar:.2f} ({int(comp.sum())} zoomed cells)",
             ))
-        if not any(c.get("box") and _touch(c["box"], zbox, m=0.0) for c in claims + out):
-            if "zoom_content" in model and "zoom_content_bar" in model and ci < len(model["zoom_content_bar"]):
-                zc_bar = float(model["zoom_content_bar"][ci])
-                if zc_bar < 1.0 and float(zv.mean()) >= 0.70:
-                    zc_cur = zone_layout(zf, zv, np.ones((G, G), bool), k=1)
-                    zc_bank = model["zoom_content"][ci].astype(np.float32)
-                    zc_d = 1.0 - float((zc_bank @ zc_cur).max())
-                    if zc_d > zc_bar:
-                        out.append(dict(
-                            kind="WRONG STATE",
-                            box=zbox,
-                            score=round(zc_d / max(zc_bar, 1e-6), 3),
-                            since="end",
-                            text=f"contents in {where(zbox)} differ from all {model['meta']['n_runs']} good runs (zoomed content check)",
-                            evidence=f"zoomed content dist {zc_d:.3f} > bar {zc_bar:.3f} ({zc_d / max(zc_bar, 1e-6):.2f}x)",
-                        ))
     return out
 
 
@@ -2655,7 +2625,7 @@ def _touch(b1, b2, m=1 / 16):
 
 # A failure is a wrong end state; everything else (timing, a mid-run moment) is a difference from the good runs.
 END_KINDS = ("UNEXPECTED", "INCOMPLETE", "WRONG TARGET", "WRONG STATE", "WRONG SPOT", "SPOT EMPTY", "WRONG LAYOUT", "VANISHED", "CAMERA MOVED", "TIMEOUT",
-             "MISSED STEP", "KNOWN FAILURE",
+             "MISSED STEP", "KNOWN FAILURE", "MID-RUN FAIL",
              "NOT MOVED", "NOT PLACED", "DROPPED", "STILL HELD", "WRONG POSE", "EXTRA")      # the last six: --objects
 OBJECTS_HELP = ("also follow every object the robot moves with SAM 2.1 (NOT MOVED, NOT PLACED, WRONG TARGET, DROPPED, "
                 "STILL HELD, WRONG POSE, EXTRA); about 40 s per run on a cloud GPU, minutes on a laptop")
@@ -3457,12 +3427,30 @@ def main_check(argv):
                             unusual.remove(g)
                     sb = res["trim_b"][0]
                     ch = _changed(s)
+                    is_process_task = not bool(model["meta"].get("zones"))
                     for g in unusual:                  # name every separate moment, not one long misleading range
                         t = lambda f: f"{(f + sb) / fps:.1f}"
                         when = ", ".join(t(a) if a == b else f"{t(a)}-{t(b)}" for a, b in g["spans"])
-                        g["info"] = not lasting(ch, g["box"])
-                        g["detail"] = (f"unusual at B {when} s ({where(g['box'])}): up to {g['score']:.1f}x what "
-                                       f"normal runs reach there" + ("; no lasting grid change detected afterwards" if g["info"] else ""))
+                        dur_s = sum(max(1, b - a + 1) for a, b in g["spans"]) / max(float(fps), 1e-6)
+                        start_s = float(g["b"][0]) / max(float(fps), 1e-6)
+                        # On 0-region process tasks (buttons, soldering, probing) where start == end, a sustained
+                        # strong mid-run anomaly (>=3.5 s, >=2.5x normal, starting after t>=2s so it's not a static
+                        # background/session shift at frame 0) IS a real process failure.
+                        if is_process_task and start_s >= 2.0 and dur_s >= 3.5 and float(g.get("score", 0.0)) >= 2.5:
+                            g["info"] = False
+                            g["kind"] = "MID-RUN FAIL"
+                            g["detail"] = (f"sustained mid-run anomaly at B {when} s ({where(g['box'])}, {dur_s:.1f} s): "
+                                           f"up to {g['score']:.1f}x what normal runs reach there")
+                            claims.append(dict(
+                                kind="MID-RUN FAIL", box=g["box"], score=round(float(g["score"]), 2),
+                                from_b=int(g["b"][0]),
+                                text=f"sustained mid-run anomaly at B {when} s ({where(g['box'])}, {dur_s:.1f} s): up to {g['score']:.1f}x normal",
+                                evidence=f"{dur_s:.1f} s sustained (>= 3.5 s) at {g['score']:.1f}x normal on 0-region process task",
+                            ))
+                        else:
+                            g["info"] = not lasting(ch, g["box"])
+                            g["detail"] = (f"unusual at B {when} s ({where(g['box'])}): up to {g['score']:.1f}x what "
+                                           f"normal runs reach there" + ("; no lasting grid change detected afterwards" if g["info"] else ""))
                     res["spatial_items"] = unusual + [x for x in sp if x["kind"] != "UNUSUAL"]
                 shown, _ = R.summary(res, 1.0, floor_items)
                 claims += [dict(kind=it["kind"], text=it["text"], box=it.get("box"), evidence="learnt from the good runs")
